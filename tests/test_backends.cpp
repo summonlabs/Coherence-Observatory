@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "coherence/aggregate.hpp"
@@ -247,7 +248,7 @@ CO_TEST(nvidia_discovery_reports_availability_without_fabrication) {
 
 CO_TEST(imported_trace_round_trip_and_rejection) {
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "cohobs-tests-trace.txt";
+      cotest::work_directory() / "cohobs-tests-trace.txt";
   std::error_code ignored;
   std::filesystem::create_directories(path.parent_path(), ignored);
 

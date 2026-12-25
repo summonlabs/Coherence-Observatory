@@ -17,7 +17,6 @@ namespace sol::coherence {
 namespace {
 
 constexpr std::string_view kNodeId = "node.synthetic.0";
-constexpr std::string_view kObserverId = "observer.local";
 constexpr std::string_view kCoherenceDomain = "cd.synthetic.0";
 constexpr std::string_view kCoherenceDomainExact = "cd.synthetic.exact";
 constexpr std::string_view kDomainHost = "md.host";

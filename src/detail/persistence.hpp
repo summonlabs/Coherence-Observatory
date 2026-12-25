@@ -7,7 +7,9 @@
 #ifndef COHERENCE_SRC_DETAIL_PERSISTENCE_HPP
 #define COHERENCE_SRC_DETAIL_PERSISTENCE_HPP
 
+#include <cstdint>
 #include <filesystem>
+#include <vector>
 
 #include "coherence/error.hpp"
 #include "coherence/persistence.hpp"
@@ -15,18 +17,28 @@
 
 namespace sol::coherence::detail {
 
-/// Writes durable structural state through a temporary file, then replaces
-/// the destination atomically.
-Result<PersistenceReport> save_state(const State& state, const std::filesystem::path& path,
-                                     const PersistenceOptions& options);
+/// Encodes durable structural state into a complete state file image.  Performs
+/// no I/O.  An image that could not be loaded again is refused.
+Result<std::vector<std::uint8_t>> encode_state(const State& state,
+                                               const PersistenceOptions& options,
+                                               PersistenceReport* report);
 
-/// Loads durable state and applies conservative recovery.
+/// Writes a state file image, through a temporary file and an atomic
+/// replacement unless the options say otherwise.
+Status write_state(const std::filesystem::path& path, const std::vector<std::uint8_t>& image,
+                   const PersistenceOptions& options);
+
+/// Reads a state file image.
+Result<std::vector<std::uint8_t>> read_state(const std::filesystem::path& path,
+                                             const PersistenceOptions& options);
+
+/// Applies a state file image with conservative recovery.
 ///
-/// The file is fully parsed and validated into staging storage first; \p state
-/// is modified only after the whole file has been accepted.  A failed load
+/// The image is fully parsed and validated into staging storage first; \p state
+/// is modified only after the whole image has been accepted.  A failed load
 /// therefore cannot partially apply.
-Result<PersistenceReport> load_state(State& state, const std::filesystem::path& path,
-                                     const PersistenceOptions& options);
+Result<PersistenceReport> apply_state(State& state, const std::vector<std::uint8_t>& image,
+                                      const PersistenceOptions& options);
 
 }  // namespace sol::coherence::detail
 

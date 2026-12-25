@@ -118,6 +118,8 @@ target_link_libraries(coherence_observatory
 
 if(WIN32)
   target_link_libraries(coherence_observatory PRIVATE ws2_32)
+else()
+  target_link_libraries(coherence_observatory PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 if(COHERENCE_OBSERVATORY_SANITIZE)
@@ -229,7 +231,9 @@ if(COHERENCE_OBSERVATORY_BUILD_TESTS)
       tests/test_persistence.cpp
       tests/test_property.cpp
       tests/test_race.cpp
-      tests/test_backends.cpp)
+      tests/test_backends.cpp
+      tests/test_contracts.cpp
+      tests/test_coordinator_contracts.cpp)
   target_link_libraries(coherence_observatory_tests
       PRIVATE SummonSoftwareLabs::CoherenceObservatory coherence_observatory_warnings)
   target_include_directories(coherence_observatory_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

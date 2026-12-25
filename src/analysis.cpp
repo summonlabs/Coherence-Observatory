@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "coherence/checked.hpp"
 #include "coherence/explanation.hpp"
 #include "detail/cost.hpp"
 #include "text_util.hpp"
@@ -24,18 +25,6 @@ namespace {
 
 using detail::OwnershipSample;
 using detail::State;
-
-EvidenceRef evidence_ref(const Observation& observation) {
-  EvidenceRef ref;
-  ref.event_id = observation.event_id;
-  ref.publisher = observation.source_publisher;
-  ref.publisher_boot = observation.publisher_boot;
-  ref.sequence = observation.sequence;
-  ref.event_type = observation.type;
-  ref.precision = observation.precision;
-  ref.provenance = observation.provenance;
-  return ref;
-}
 
 EvidenceRef evidence_ref(const OwnershipSample& sample) {
   EvidenceRef ref;
@@ -82,16 +71,6 @@ void add_missing(Finding& finding, std::string text) {
   if (std::find(finding.missing_evidence.begin(), finding.missing_evidence.end(), text) ==
       finding.missing_evidence.end()) {
     finding.missing_evidence.push_back(std::move(text));
-  }
-}
-
-void add_ambiguity(Finding& finding, std::string text) {
-  if (finding.ambiguity.size() >= Limits::kMaxAttributionCandidates) {
-    return;
-  }
-  if (std::find(finding.ambiguity.begin(), finding.ambiguity.end(), text) ==
-      finding.ambiguity.end()) {
-    finding.ambiguity.push_back(std::move(text));
   }
 }
 
@@ -403,8 +382,11 @@ std::vector<Finding> analyze_hotspots(const State& state, const HotspotPolicy& p
         case Locality::PooledMemory:
           exceeded = bucket.bytes >= policy.min_cxl_class_bytes;
           break;
-        default:
+        case Locality::SameRootComplex:
           exceeded = bucket.bytes >= policy.min_cross_domain_bytes;
+          break;
+        default:
+          // Local traffic crosses nothing.
           break;
       }
       if (!exceeded || findings.size() >= per_subject_cap) {
@@ -558,7 +540,7 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
         best_start = start;
       }
     }
-    if (best_length < static_cast<std::size_t>(policy.min_alternations) + 1) {
+    if (best_length < 2) {
       continue;
     }
 
@@ -570,7 +552,15 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
       ++window_start;
     }
     const std::size_t window_length = best_start + best_length - window_start;
-    if (window_length < static_cast<std::size_t>(policy.min_alternations) + 1) {
+    // Repeated transfers in one direction belong to the run, but only a change
+    // of direction is an alternation.
+    std::uint64_t alternations = 0;
+    for (std::size_t i = window_start + 1; i < window_start + window_length; ++i) {
+      if (samples[i].from.id == samples[i - 1].to.id && samples[i].to.id == samples[i - 1].from.id) {
+        ++alternations;
+      }
+    }
+    if (alternations == 0 || alternations < policy.min_alternations) {
       continue;
     }
 
@@ -595,7 +585,7 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
     } else {
       add_missing(finding, "region.registration");
     }
-    finding.alternations = static_cast<std::uint64_t>(window_length - 1);
+    finding.alternations = alternations;
     finding.granularity = samples[window_start].granularity;
 
     Precision weakest_precision = Precision::ExactEvent;
@@ -603,6 +593,7 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
     Reality reality = reality_of(provenance);
     std::uint64_t transfers = 0;
     std::uint64_t bytes_estimate = 0;
+    bool sequence_truncated = false;
     for (std::size_t i = window_start; i < window_start + window_length; ++i) {
       const OwnershipSample& sample = samples[i];
       weakest_precision = weakest(weakest_precision, sample.precision);
@@ -610,6 +601,11 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
       add_participant(finding, sample.from.id.str());
       add_participant(finding, sample.to.id.str());
       push_evidence(finding.evidence, evidence_ref(sample));
+      ++transfers;
+      bytes_estimate += 64;
+      if (sequence_truncated) {
+        continue;
+      }
       if (i > window_start) {
         finding.direction_sequence.push_back(' ');
       }
@@ -623,10 +619,8 @@ std::vector<Finding> analyze_ping_pong(const State& state, const PingPongPolicy&
         finding.missing_evidence.push_back(
             "direction sequence truncated at 160 characters; the alternation count and "
             "evidence references carry the complete pattern");
-        break;
+        sequence_truncated = true;
       }
-      ++transfers;
-      bytes_estimate += 64;
     }
     finding.precision = weakest_precision;
     finding.provenance = provenance;
@@ -682,14 +676,16 @@ std::vector<Finding> analyze_false_sharing(const State& state, const FalseSharin
       if (precision_rank(sample.precision) < precision_rank(policy.min_precision)) {
         continue;
       }
+      reality = have_sample ? combine_reality(reality, reality_of(sample.provenance))
+                            : reality_of(sample.provenance);
       have_sample = true;
       weakest_precision = weakest(weakest_precision, sample.precision);
-      reality = combine_reality(reality, reality_of(sample.provenance));
       provenance = sample.provenance;
       if (granularity_rank(sample.granularity) > granularity_rank(finest)) {
         finest = sample.granularity;
       }
-      std::string line_key = "unknown";
+      // Samples without a line identity share the empty key, which no line has.
+      std::string line_key;
       if (sample.granularity == EvidenceGranularity::CacheLine && !sample.line_index.empty()) {
         any_line_identity = true;
         line_key = sample.line_index;
@@ -736,7 +732,7 @@ std::vector<Finding> analyze_false_sharing(const State& state, const FalseSharin
     std::uint64_t max_line_writers = 0;
     std::string hottest_line;
     for (const auto& line : lines) {
-      if (line.second.writers.size() > max_line_writers) {
+      if (!line.first.empty() && line.second.writers.size() > max_line_writers) {
         max_line_writers = line.second.writers.size();
         hottest_line = line.first;
       }
@@ -764,7 +760,8 @@ std::vector<Finding> analyze_false_sharing(const State& state, const FalseSharin
           finding.contention = ContentionClass::CacheLineFalseSharingSupported;
           add_reason(finding, finding_reason::kDistinctWritersPerLine);
           add_reason(finding, finding_reason::kSharedReadWithInvalidations);
-          add_metric(finding, "line.index", 0.0, "line:" + hottest_line, 0.0, false);
+          add_metric(finding, "line.index", 0.0, detail::truncate("line:" + hottest_line, 48), 0.0,
+                     false);
         } else if (!any_line_identity) {
           finding.contention = ContentionClass::InsufficientGranularity;
           add_reason(finding, finding_reason::kInsufficientGranularity);
@@ -839,11 +836,15 @@ std::vector<Finding> analyze_invalidations(const State& state, const Invalidatio
   key.reserve(256);
 
   for (const JournalEntry& entry : state.journal) {
+    if (!counts_as_current_evidence(entry.outcome)) {
+      continue;
+    }
     const Observation& observation = entry.observation;
     if (observation.counter_delta.has_value()) {
       if (observation.type == EventType::Invalidation ||
           observation.type == EventType::RegionInvalidation) {
-        aggregate_counter_invalidations += *observation.counter_delta;
+        aggregate_counter_invalidations =
+            checked_add(aggregate_counter_invalidations, *observation.counter_delta).value;
       }
       continue;
     }
@@ -893,7 +894,9 @@ std::vector<Finding> analyze_invalidations(const State& state, const Invalidatio
                               ? observation.precision
                               : weakest(accum.row.precision, observation.precision);
     accum.row.provenance = observation.provenance;
-    accum.row.reality = combine_reality(accum.row.reality, reality_of(observation.provenance));
+    accum.row.reality = accum.row.individual_events == 0
+                            ? reality_of(observation.provenance)
+                            : combine_reality(accum.row.reality, reality_of(observation.provenance));
     accum.row.bytes_invalidated += observation.bytes;
     ++accum.row.individual_events;
     accum.timestamps.push_back(observation.timestamp_ns);
@@ -905,16 +908,18 @@ std::vector<Finding> analyze_invalidations(const State& state, const Invalidatio
     std::size_t burst_count = 0;
     std::uint64_t max_burst = 0;
     std::size_t start = 0;
+    bool in_burst = false;
     for (std::size_t i = 0; i < accum.timestamps.size(); ++i) {
       while (accum.timestamps[i] - accum.timestamps[start] > policy.burst_window_ns) {
         ++start;
       }
       const std::size_t size = i - start + 1;
-      if (size >= policy.burst_threshold) {
-        if (size == policy.burst_threshold || (i > 0 && accum.timestamps[i] != accum.timestamps[i - 1])) {
-          ++burst_count;
-        }
+      // One burst lasts until the window falls below the threshold again.
+      const bool bursting = size >= policy.burst_threshold;
+      if (bursting && !in_burst) {
+        ++burst_count;
       }
+      in_burst = bursting;
       if (size > max_burst) {
         max_burst = size;
       }
@@ -990,7 +995,10 @@ std::vector<Finding> analyze_invalidations(const State& state, const Invalidatio
       if (a.source != b.source) {
         return a.source < b.source;
       }
-      return a.target < b.target;
+      if (a.target != b.target) {
+        return a.target < b.target;
+      }
+      return a.region_generation < b.region_generation;
     });
   }
   finalize_findings(findings, policy.max_findings);
@@ -1005,6 +1013,9 @@ std::vector<Finding> analyze_remote_access(const State& state, const RemoteAcces
   key.reserve(256);
 
   for (const JournalEntry& entry : state.journal) {
+    if (!counts_as_current_evidence(entry.outcome)) {
+      continue;
+    }
     const Observation& observation = entry.observation;
     const bool remote_type = observation.type == EventType::RemoteRead ||
                              observation.type == EventType::RemoteWrite ||
@@ -1052,13 +1063,18 @@ std::vector<Finding> analyze_remote_access(const State& state, const RemoteAcces
     row.precision = row.accesses == 0 ? observation.precision
                                       : weakest(row.precision, observation.precision);
     row.provenance = observation.provenance;
-    row.reality = combine_reality(row.reality, reality_of(observation.provenance));
-    row.aggregate_only = observation.counter_delta.has_value();
+    row.reality = row.accesses == 0
+                      ? reality_of(observation.provenance)
+                      : combine_reality(row.reality, reality_of(observation.provenance));
+    // One counter delta in it makes the whole row an aggregate.
+    row.aggregate_only = row.aggregate_only || observation.counter_delta.has_value();
     row.bytes += observation.bytes;
     ++row.accesses;
     if (observation.direction == AccessDirection::Write ||
         observation.direction == AccessDirection::ReadModifyWrite ||
-        observation.type == EventType::RemoteWrite) {
+        observation.direction == AccessDirection::Atomic ||
+        observation.type == EventType::RemoteWrite ||
+        observation.type == EventType::RemoteAtomic) {
       ++row.write_accesses;
     } else {
       ++row.read_accesses;
@@ -1216,7 +1232,7 @@ std::vector<Finding> analyze_operational(const State& state) {
   // ---- Counter discontinuity -------------------------------------------
   for (const auto& entry : state.counters) {
     const CounterState& counter = entry.second;
-    if (counter.resets == 0 && counter.wraps == 0) {
+    if (counter.resets == 0 && counter.wraps == 0 && !counter.saturated) {
       continue;
     }
     Finding finding = make(FindingKind::CounterDiscontinuity, "counter", entry.first.counter);
@@ -1232,6 +1248,10 @@ std::vector<Finding> analyze_operational(const State& state) {
       add_reason(finding, finding_reason::kCounterWrap);
       add_metric(finding, "counter.wraps", static_cast<double>(counter.wraps), "wraps", 0.0,
                  false);
+    }
+    if (counter.saturated) {
+      add_reason(finding, finding_reason::kAggregateSaturation);
+      add_metric(finding, "counter.saturated", 1.0, "flag", 0.0, false);
     }
     add_metric(finding, "counter.accumulated", static_cast<double>(counter.accumulated), "units",
                0.0, false);
@@ -1310,7 +1330,7 @@ std::vector<Finding> analyze_operational(const State& state) {
     finding.provenance = Provenance::Unknown;
     finding.reality = Reality::Real;
     add_reason(finding, finding_reason::kNoCapability);
-    finding.missing_evidence.push_back(entry.second.detail);
+    finding.missing_evidence.push_back(detail::truncate(entry.second.detail, 256));
     finding.ambiguity.push_back(std::string("status=") +
                                 std::string(to_string(entry.second.status)));
     sort_finding(finding);

@@ -80,7 +80,9 @@ class DynamicLibrary {
       return nullptr;
     }
 #if defined(_WIN32)
-    return reinterpret_cast<Fn>(GetProcAddress(reinterpret_cast<HMODULE>(handle_), name));
+    // Through void*: the exported function has the type named by Fn, not FARPROC.
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(
+        GetProcAddress(reinterpret_cast<HMODULE>(handle_), name)));
 #else
     return reinterpret_cast<Fn>(dlsym(handle_, name));
 #endif

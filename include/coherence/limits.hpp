@@ -67,6 +67,7 @@ struct Limits {
   static constexpr std::size_t kMaxHistoryRecords = 1u << 13;
   static constexpr std::size_t kMaxHistoryAggregates = 4096;
   static constexpr std::size_t kMaxPublisherWatermarks = 256;
+  static constexpr std::size_t kMaxCapabilityCount = 256;
 
   // ---- Persistence ----------------------------------------------------
   static constexpr std::uint64_t kMaxPersistenceBytes = 256ull << 20;

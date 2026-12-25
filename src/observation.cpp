@@ -175,7 +175,8 @@ Status validate_observation_structure(const Observation& observation) {
   if (observation.publisher_boot.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "publisher boot identity must be non-zero");
   }
-  if (observation.timestamp_ns < 0 || observation.timestamp_ns > Limits::kMaxTimestampNs) {
+  if (observation.timestamp_ns < 0 ||
+      static_cast<std::uint64_t>(observation.timestamp_ns) > Limits::kMaxTimestampNs) {
     return fail(ErrorCode::OutOfRange, "observation timestamp out of range");
   }
   if (observation.sequence.is_zero()) {
@@ -247,7 +248,7 @@ Status validate_observation_structure(const Observation& observation) {
       static_cast<std::size_t>(observation.state_after) > 9) {
     return fail(ErrorCode::InvalidArgument, "coherence state out of range");
   }
-  if (static_cast<std::size_t>(observation.locality) > kLocalityCount) {
+  if (static_cast<std::size_t>(observation.locality) >= kLocalityCount) {
     return fail(ErrorCode::InvalidArgument, "locality class out of range");
   }
   if (static_cast<std::size_t>(observation.provenance) > 9) {
@@ -320,6 +321,9 @@ Status validate_counter_publication(const CounterPublication& publication) {
   if (publication.publisher_boot.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "counter publisher boot must be non-zero");
   }
+  if (publication.generation.is_zero()) {
+    return fail(ErrorCode::InvalidArgument, "counter generation must be non-zero");
+  }
   if (publication.counter.empty()) {
     return fail(ErrorCode::InvalidArgument, "counter identity is empty");
   }
@@ -348,7 +352,8 @@ Status validate_counter_publication(const CounterPublication& publication) {
   if (publication.sequence.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "counter sequence must be non-zero");
   }
-  if (publication.timestamp_ns < 0 || publication.timestamp_ns > Limits::kMaxTimestampNs) {
+  if (publication.timestamp_ns < 0 ||
+      static_cast<std::uint64_t>(publication.timestamp_ns) > Limits::kMaxTimestampNs) {
     return fail(ErrorCode::OutOfRange, "counter timestamp out of range");
   }
   if (static_cast<std::size_t>(publication.provenance) > 9) {
@@ -358,6 +363,39 @@ Status validate_counter_publication(const CounterPublication& publication) {
     return fail(ErrorCode::InvalidArgument, "counter granularity out of range");
   }
 
+  // The delta becomes an observation, so its references obey the same rules.
+  if (publication.source.has_value()) {
+    const Status s = validate_resource_ref(*publication.source, "counter source");
+    if (!s.ok()) return s;
+  }
+  if (publication.target.has_value()) {
+    const Status s = validate_resource_ref(*publication.target, "counter target");
+    if (!s.ok()) return s;
+  }
+  if (publication.source.has_value() && publication.target.has_value() &&
+      publication.source->kind == publication.target->kind &&
+      publication.source->id == publication.target->id) {
+    return fail(ErrorCode::InvalidArgument, "source and target refer to the same resource",
+                publication.source->id.str());
+  }
+  if (publication.region.has_value()) {
+    const Status s = validate_identity_token(publication.region->view());
+    if (!s.ok()) {
+      return Status(Error(s.code(), "counter region identity invalid", s.error().message()));
+    }
+  }
+  if (publication.workload.has_value()) {
+    const Status s = validate_identity_token(publication.workload->view());
+    if (!s.ok()) {
+      return Status(Error(s.code(), "counter workload identity invalid", s.error().message()));
+    }
+  }
+  if (publication.mapped_type == EventType::UnknownCoherenceEvent &&
+      !publication.metadata.contains(kBackendEventKey)) {
+    return fail(ErrorCode::InvalidArgument,
+                "a counter of an unknown coherence event must retain backend event detail",
+                std::string(kBackendEventKey));
+  }
   if (publication.region.has_value()) {
     if (publication.scope != CounterScope::PerRegion) {
       return fail(ErrorCode::InvalidArgument,

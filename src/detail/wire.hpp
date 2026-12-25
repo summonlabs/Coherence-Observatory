@@ -69,6 +69,8 @@ Result<SnapshotPtr> read_snapshot(PayloadReader& reader);
 
 /// Acknowledgement / error payload.
 struct AckPayload {
+  /// Fields a request does not use stay zero.  BUMP_TOPOLOGY answers with the
+  /// new topology generation in \c accepted.
   AckStatus status = AckStatus::Accepted;
   CoordinatorEpoch coordinator_epoch;
   ObservationEpoch observation_epoch;
@@ -78,7 +80,9 @@ struct AckPayload {
   std::uint64_t duplicates = 0;
   std::uint64_t late = 0;
   std::uint64_t missing = 0;
-  std::uint64_t produced_delta = 0;
+  /// PUBLISH_EVENT: 1 when the evidence was counted.  PUBLISH_COUNTER: 1 when
+  /// the sample produced a delta.
+  std::uint64_t counted = 0;
   std::uint64_t delta = 0;
   std::uint64_t discontinuity = 0;
 };

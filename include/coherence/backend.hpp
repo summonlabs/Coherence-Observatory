@@ -131,8 +131,9 @@ class COHERENCE_API LocalPublisherHost : public IngestionSink, public StructureR
     bool stamp_topology_generation = true;
   };
 
+  LocalPublisherHost(Observatory& observatory, PublisherRegistration registration);
   LocalPublisherHost(Observatory& observatory, PublisherRegistration registration,
-                     Options options = {});
+                     Options options);
   ~LocalPublisherHost() override;
 
   LocalPublisherHost(const LocalPublisherHost&) = delete;
@@ -171,6 +172,9 @@ class COHERENCE_API LocalPublisherHost : public IngestionSink, public StructureR
   std::uint64_t accepted_observations() const noexcept { return accepted_; }
 
  private:
+  /// Fills in the identity, epochs and sequence the caller left unset.
+  void stamp(Observation& observation);
+
   Observatory* observatory_;
   PublisherRegistration registration_;
   Options options_;

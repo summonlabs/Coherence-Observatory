@@ -18,6 +18,8 @@ constexpr std::size_t kMaxTextShort = Limits::kMaxNameLength;
 /// more reports the omission explicitly rather than truncating silently.
 constexpr std::uint32_t kMaxWireAggregateBuckets = 2048;
 constexpr std::size_t kMaxTextAnnotation = Limits::kMaxRegionAnnotationLength;
+/// Two identities joined by "->".
+constexpr std::size_t kMaxTextPair = 2 * Limits::kMaxNameLength + 2;
 
 Status require_enum(PayloadReader& reader, std::uint8_t* out, std::uint8_t exclusive_max,
                     const char* what) {
@@ -1191,7 +1193,7 @@ Status write_finding(PayloadWriter& writer, const Finding& finding) {
   writer.u8(static_cast<std::uint8_t>(finding.kind));
   Status status = writer.text(finding.subject_kind, 32);
   if (!status.ok()) return status;
-  status = writer.text(finding.subject, kMaxTextAnnotation);
+  status = writer.text(finding.subject, kMaxTextPair);
   if (!status.ok()) return status;
   status = write_string_list(writer, finding.reasons, 32, kMaxTextShort);
   if (!status.ok()) return status;
@@ -1247,7 +1249,7 @@ Result<Finding> read_finding(PayloadReader& reader) {
   if (!status.ok()) return Result<Finding>(status.error());
   status = reader.text(&finding.subject_kind, 32);
   if (!status.ok()) return Result<Finding>(status.error());
-  status = reader.text(&finding.subject, kMaxTextAnnotation);
+  status = reader.text(&finding.subject, kMaxTextPair);
   if (!status.ok()) return Result<Finding>(status.error());
   status = read_string_list(reader, &finding.reasons, 32, kMaxTextShort);
   if (!status.ok()) return Result<Finding>(status.error());
@@ -1336,7 +1338,7 @@ Status write_attribution(PayloadWriter& writer, const AttributionResult& attribu
   writer.u32(static_cast<std::uint32_t>(attribution.targets.size()));
   for (const AttributionTarget& target : attribution.targets) {
     writer.u8(static_cast<std::uint8_t>(target.kind));
-    status = writer.text(target.value, kMaxTextAnnotation);
+    status = writer.text(target.value, kMaxTextPair);
     if (!status.ok()) return status;
     writer.u64(target.generation);
   }
@@ -1388,7 +1390,7 @@ Result<AttributionResult> read_attribution(PayloadReader& reader) {
     std::uint8_t kind = 0;
     status = require_enum(reader, &kind, 9, "attribution target kind");
     if (!status.ok()) return Result<AttributionResult>(status.error());
-    status = reader.text(&target.value, kMaxTextAnnotation);
+    status = reader.text(&target.value, kMaxTextPair);
     if (!status.ok()) return Result<AttributionResult>(status.error());
     status = reader.u64(&target.generation);
     if (!status.ok()) return Result<AttributionResult>(status.error());
@@ -1515,7 +1517,7 @@ Status write_snapshot(PayloadWriter& writer, const Snapshot& snapshot) {
       break;
     }
     writer.u8(static_cast<std::uint8_t>(entry.first.dimension));
-    Status status = writer.text(entry.first.value, kMaxTextAnnotation);
+    Status status = writer.text(entry.first.value, kMaxTextPair);
     if (!status.ok()) return status;
     writer.u64(entry.second.observations);
     writer.u64(entry.second.bytes);
@@ -1803,7 +1805,7 @@ Result<SnapshotPtr> read_snapshot(PayloadReader& reader) {
     status = require_enum(reader, &dimension, kAggregateDimensionCount,
                           "aggregate dimension");
     if (!status.ok()) return Result<SnapshotPtr>(status.error());
-    status = reader.text(&key.value, kMaxTextAnnotation);
+    status = reader.text(&key.value, kMaxTextPair);
     if (!status.ok()) return Result<SnapshotPtr>(status.error());
     status = reader.u64(&value.observations);
     if (!status.ok()) return Result<SnapshotPtr>(status.error());
@@ -1971,7 +1973,7 @@ Status write_ack(PayloadWriter& writer, const AckPayload& ack) {
   writer.u64(ack.duplicates);
   writer.u64(ack.late);
   writer.u64(ack.missing);
-  writer.u64(ack.produced_delta);
+  writer.u64(ack.counted);
   writer.u64(ack.delta);
   writer.u64(ack.discontinuity);
   return Status();
@@ -2003,7 +2005,7 @@ Result<AckPayload> read_ack(PayloadReader& reader) {
   if (!status.ok()) return Result<AckPayload>(status.error());
   status = reader.u64(&ack.missing);
   if (!status.ok()) return Result<AckPayload>(status.error());
-  status = reader.u64(&ack.produced_delta);
+  status = reader.u64(&ack.counted);
   if (!status.ok()) return Result<AckPayload>(status.error());
   status = reader.u64(&ack.delta);
   if (!status.ok()) return Result<AckPayload>(status.error());

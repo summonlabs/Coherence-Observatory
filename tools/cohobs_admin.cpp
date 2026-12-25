@@ -7,9 +7,11 @@
 // This is deliberately a separate executable from the read-only inspection
 // tool: inspection must never be able to mutate coordinator state.
 
-#include <cstdlib>
+#include <charconv>
+#include <cstdint>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "cli_support.hpp"
@@ -134,12 +136,11 @@ int main(int argc, char** argv) {
       return 2;
     }
     std::uint64_t generation = 0;
-    for (char c : positional[2]) {
-      if (c < '0' || c > '9') {
-        std::cerr << "error: generation must be numeric\n";
-        return 2;
-      }
-      generation = generation * 10u + static_cast<std::uint64_t>(c - '0');
+    const char* end = positional[2].data() + positional[2].size();
+    const auto [stop, error] = std::from_chars(positional[2].data(), end, generation);
+    if (error != std::errc() || stop != end) {
+      std::cerr << "error: generation must be numeric\n";
+      return 2;
     }
     const sol::coherence::Status retired = client.retire_region(
         region.value(), sol::coherence::MemoryRegionGeneration{generation},

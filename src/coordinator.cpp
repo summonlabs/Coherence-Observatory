@@ -19,7 +19,9 @@
 #include "coherence/coordinator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <string>
@@ -39,6 +41,11 @@ using detail::AckPayload;
 using detail::Socket;
 
 constexpr std::uint32_t kPollIntervalMs = 20;
+
+/// Connections above the bound that are kept just long enough to tell the
+/// client why it is refused.
+constexpr std::size_t kRefusalSlots = 8;
+constexpr std::chrono::seconds kRefusalPatience{5};
 
 bool role_may_send(ClientRole role, MessageType type) noexcept {
   switch (type) {
@@ -88,6 +95,9 @@ struct CoordinatorServer::Impl {
     bool publisher_registered = false;
     PublisherId publisher_id;
     PublisherBootId publisher_boot;
+    /// Accepted above the bound: its first frame is answered with a refusal.
+    bool refused = false;
+    std::chrono::steady_clock::time_point refused_at;
     std::string peer;
     std::vector<std::uint8_t> buffer;
   };
@@ -108,31 +118,96 @@ struct CoordinatorServer::Impl {
   std::mutex state_mutex;
   std::string endpoint;
 
+  /// A publisher whose connection ended and whose grace period is running.
+  /// Touched by the I/O thread only.
+  struct PendingFence {
+    PublisherId publisher;
+    PublisherBootId boot;
+    std::string detail;
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::vector<PendingFence> pending_fences;
+  /// Set by the I/O thread once it has left its loop.
+  bool draining = false;
+
   // ---- helpers ---------------------------------------------------------
 
-  void send_ack(const Session& session, AckStatus status, std::string detail,
-                std::uint64_t accepted = 0, std::uint64_t rejected = 0,
-                std::uint64_t duplicates = 0, std::uint64_t late = 0,
-                std::uint64_t missing = 0) {
-    AckPayload ack;
-    ack.status = status;
+  void send_ack(Session& session, AckPayload ack) {
     ack.coordinator_epoch = observatory.coordinator_epoch();
     ack.observation_epoch = observatory.observation_epoch();
-    ack.detail = std::move(detail);
-    ack.accepted = accepted;
-    ack.rejected = rejected;
-    ack.duplicates = duplicates;
-    ack.late = late;
-    ack.missing = missing;
+    ack.detail = detail::truncate(ack.detail, 256);
     Frame frame;
-    frame.type = status == AckStatus::Accepted || status == AckStatus::PartiallyAccepted
+    frame.type = ack.status == AckStatus::Accepted || ack.status == AckStatus::PartiallyAccepted
                      ? MessageType::Ack
                      : MessageType::Error;
     frame.flags = frame_flags::kResponse;
     PayloadWriter writer;
     detail::write_ack(writer, ack);
     frame.payload = writer.data();
-    detail::send_frame(session.socket, frame);
+    deliver(session, frame);
+  }
+
+  void send_ack(Session& session, AckStatus status, std::string detail,
+                std::uint64_t accepted = 0) {
+    AckPayload ack;
+    ack.status = status;
+    ack.detail = std::move(detail);
+    ack.accepted = accepted;
+    send_ack(session, std::move(ack));
+  }
+
+  /// Sends a query response, or an error when it cannot be sent whole: a
+  /// client must never receive a partial or oversized payload.
+  void send_response(Session& session, MessageType type, const Status& serialized,
+                     const PayloadWriter& writer) {
+    if (!serialized.ok() || writer.data().size() > Limits::kMaxFramePayload) {
+      protocol_rejections.fetch_add(1, std::memory_order_relaxed);
+      send_ack(session, AckStatus::InternalError,
+               std::string(to_string(type)) + " serialization failed: " +
+                   (serialized.ok() ? std::string("the payload exceeds the frame bound")
+                                    : serialized.describe()));
+      return;
+    }
+    Frame response;
+    response.type = type;
+    response.flags = frame_flags::kResponse;
+    response.payload = writer.data();
+    deliver(session, response);
+  }
+
+  /// A frame that was not delivered whole leaves the stream misaligned, so the
+  /// connection ends with it.
+  void deliver(Session& session, const Frame& frame) {
+    if (!detail::send_frame(session.socket, frame).ok()) {
+      close_session(session);
+    }
+  }
+
+  bool fully_read(Session& session, const PayloadReader& reader, const char* message) {
+    if (reader.exhausted()) {
+      return true;
+    }
+    fail_session(session, ErrorCode::TrailingBytes, std::string("trailing bytes in ") + message);
+    return false;
+  }
+
+  /// A connection carries the evidence of the one publisher it registered.
+  bool may_publish(Session& session, const PublisherId& publisher, PublisherBootId boot,
+                   EvidenceGeneration generation) {
+    if (!session.publisher_registered || publisher != session.publisher_id) {
+      fail_session(session, ErrorCode::Unauthorized,
+                   "a connection may publish only the evidence of the publisher it registered");
+      return false;
+    }
+    if (boot != session.publisher_boot) {
+      send_ack(session, AckStatus::StaleBoot, "evidence names a boot this connection does not hold");
+      return false;
+    }
+    if (generation.is_zero()) {
+      send_ack(session, AckStatus::StaleGeneration, "evidence generation is missing");
+      return false;
+    }
+    return true;
   }
 
   void fail_session(Session& session, ErrorCode code, std::string detail) {
@@ -143,18 +218,51 @@ struct CoordinatorServer::Impl {
 
   void close_session(Session& session) {
     if (session.publisher_registered) {
-      const Result<PublisherView> fenced = observatory.fence_publisher_boot(
-          session.publisher_id, session.publisher_boot, FenceReason::ConnectionClosed,
-          "publisher transport connection ended (" + session.peer + ")");
-      (void)fenced;
+      PendingFence fence;
+      fence.publisher = session.publisher_id;
+      fence.boot = session.publisher_boot;
+      fence.detail = "publisher transport connection ended (" + session.peer + ")";
       session.publisher_registered = false;
+      if (options.publisher_reap_delay_ns > 0 && !draining) {
+        fence.deadline = std::chrono::steady_clock::now() +
+                         std::chrono::nanoseconds(options.publisher_reap_delay_ns);
+        pending_fences.push_back(std::move(fence));
+      } else {
+        apply_fence(fence);
+      }
     }
+    // The answer sent last still reaches the client.
+    detail::socket_finish(session.socket);
     session.socket.close();
+  }
+
+  /// A boot whose connection this shutdown ends has not failed: the recorded
+  /// reason lets it resume from its watermark after the restart.
+  void apply_fence(const PendingFence& fence) {
+    const Result<PublisherView> fenced = observatory.fence_publisher_boot(
+        fence.publisher, fence.boot,
+        draining ? FenceReason::CoordinatorRestart : FenceReason::ConnectionClosed, fence.detail);
+    (void)fenced;
+  }
+
+  void apply_due_fences() {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(pending_fences, [this, now](const PendingFence& fence) {
+      if (!draining && fence.deadline > now) {
+        return false;
+      }
+      apply_fence(fence);
+      return true;
+    });
   }
 
   // ---- dispatch --------------------------------------------------------
 
   void dispatch(Session& session, const Frame& frame) {
+    if (session.refused) {
+      fail_session(session, ErrorCode::Capacity, "connection capacity reached");
+      return;
+    }
     if (frame.type == MessageType::Hello) {
       handle_hello(session, frame);
       return;
@@ -246,7 +354,7 @@ struct CoordinatorServer::Impl {
     writer.text(endpoint, Limits::kMaxRegionAnnotationLength);
     writer.u8(static_cast<std::uint8_t>(session.role));
     response.payload = writer.data();
-    detail::send_frame(session.socket, response);
+    deliver(session, response);
   }
 
   void handle_heartbeat(Session& session, const Frame& frame) {
@@ -269,11 +377,34 @@ struct CoordinatorServer::Impl {
       fail_session(session, ErrorCode::TrailingBytes, "trailing bytes in REGISTER_PUBLISHER");
       return;
     }
-    const Result<PublisherView> view = observatory.register_publisher(registration.value());
+    const PublisherRegistration& wanted = registration.value();
+    if (session.publisher_registered && wanted.id != session.publisher_id) {
+      fail_session(session, ErrorCode::Unauthorized, "a connection registers one publisher only");
+      return;
+    }
+    bool held_elsewhere = false;
+    {
+      const std::lock_guard<std::mutex> lock(sessions_mutex);
+      for (const auto& entry : sessions) {
+        const Session& other = entry.second;
+        held_elsewhere = held_elsewhere ||
+                         (other.id != session.id && other.publisher_registered &&
+                          other.publisher_id == wanted.id && other.publisher_boot == wanted.boot);
+      }
+    }
+    if (held_elsewhere) {
+      send_ack(session, AckStatus::StaleBoot, "publisher boot is held by another connection");
+      return;
+    }
+    const Result<PublisherView> view = observatory.register_publisher(wanted);
     if (!view.ok()) {
       send_ack(session, ack_status_for(view.code()), view.error().describe());
       return;
     }
+    // Reconnected within the grace period: the boot keeps its authority.
+    std::erase_if(pending_fences, [&view](const PendingFence& fence) {
+      return fence.publisher == view.value().id && fence.boot == view.value().boot;
+    });
     session.publisher_registered = true;
     session.publisher_id = view.value().id;
     session.publisher_boot = view.value().boot;
@@ -291,21 +422,40 @@ struct CoordinatorServer::Impl {
       fail_session(session, ErrorCode::TrailingBytes, "trailing bytes in PUBLISH_EVENT");
       return;
     }
-    const Result<IngestionOutcome> outcome = observatory.ingest(observation.take());
-    if (!outcome.ok()) {
-      send_ack(session, ack_status_for(outcome.code()), outcome.error().describe());
+    if (!may_publish(session, observation.value().source_publisher,
+                     observation.value().publisher_boot,
+                     observation.value().evidence_generation)) {
       return;
     }
-    AckStatus status = AckStatus::Accepted;
-    if (outcome.value().disposition == IngestionDisposition::Duplicate) {
-      status = AckStatus::PartiallyAccepted;
-    } else if (outcome.value().disposition == IngestionDisposition::Rejected) {
-      status = ack_status_for(outcome.value().code);
+    const Result<IngestionOutcome> ingested = observatory.ingest(observation.take());
+    if (!ingested.ok()) {
+      send_ack(session, ack_status_for(ingested.code()), ingested.error().describe());
+      return;
     }
-    send_ack(session, status, outcome.value().detail, 1, 0,
-             outcome.value().disposition == IngestionDisposition::Duplicate ? 1 : 0,
-             outcome.value().disposition == IngestionDisposition::AcceptedLate ? 1 : 0,
-             outcome.value().missing_sequences);
+    const IngestionOutcome& outcome = ingested.value();
+    AckPayload ack;
+    ack.detail = outcome.detail;
+    ack.missing = outcome.missing_sequences;
+    switch (outcome.disposition) {
+      case IngestionDisposition::Accepted:
+      case IngestionDisposition::AcceptedLate:
+        ack.accepted = 1;
+        ack.late = outcome.disposition == IngestionDisposition::AcceptedLate ? 1 : 0;
+        ack.counted = outcome.counted ? 1 : 0;
+        if (!outcome.counted) {
+          ack.detail = "not counted: " + outcome.attribution_reason;
+        }
+        break;
+      case IngestionDisposition::Duplicate:
+        ack.status = AckStatus::PartiallyAccepted;
+        ack.duplicates = 1;
+        break;
+      case IngestionDisposition::Rejected:
+        ack.status = ack_status_for(outcome.code);
+        ack.rejected = 1;
+        break;
+    }
+    send_ack(session, std::move(ack));
   }
 
   void handle_publish_batch(Session& session, const Frame& frame) {
@@ -334,15 +484,27 @@ struct CoordinatorServer::Impl {
       fail_session(session, ErrorCode::TrailingBytes, "trailing bytes in PUBLISH_BATCH");
       return;
     }
+    for (const Observation& observation : observations) {
+      if (!may_publish(session, observation.source_publisher, observation.publisher_boot,
+                       observation.evidence_generation)) {
+        return;
+      }
+    }
     const Result<BatchOutcome> outcome = observatory.ingest_batch(std::move(observations));
     if (!outcome.ok()) {
       send_ack(session, ack_status_for(outcome.code()), outcome.error().describe());
       return;
     }
     const BatchOutcome& batch = outcome.value();
-    send_ack(session, batch.rejected == 0 ? AckStatus::Accepted : AckStatus::PartiallyAccepted,
-             "batch", batch.accepted + batch.accepted_late, batch.rejected, batch.duplicates,
-             batch.accepted_late, batch.missing_sequences);
+    AckPayload ack;
+    ack.status = batch.rejected == 0 ? AckStatus::Accepted : AckStatus::PartiallyAccepted;
+    ack.detail = "batch";
+    ack.accepted = batch.accepted + batch.accepted_late;
+    ack.rejected = batch.rejected;
+    ack.duplicates = batch.duplicates;
+    ack.late = batch.accepted_late;
+    ack.missing = batch.missing_sequences;
+    send_ack(session, std::move(ack));
   }
 
   void handle_publish_counter(Session& session, const Frame& frame) {
@@ -356,12 +518,28 @@ struct CoordinatorServer::Impl {
       fail_session(session, ErrorCode::TrailingBytes, "trailing bytes in PUBLISH_COUNTER");
       return;
     }
-    const Result<CounterOutcome> outcome = observatory.ingest_counter(publication.take());
-    if (!outcome.ok()) {
-      send_ack(session, ack_status_for(outcome.code()), outcome.error().describe());
+    if (!may_publish(session, publication.value().publisher, publication.value().publisher_boot,
+                     publication.value().evidence_generation)) {
       return;
     }
-    send_ack(session, AckStatus::Accepted, outcome.value().detail, 1, 0, 0, 0, 0);
+    const Result<CounterOutcome> ingested = observatory.ingest_counter(publication.take());
+    if (!ingested.ok()) {
+      send_ack(session, ack_status_for(ingested.code()), ingested.error().describe());
+      return;
+    }
+    const CounterOutcome& outcome = ingested.value();
+    AckPayload ack;
+    ack.detail = outcome.discontinuity ? outcome.discontinuity_reason : outcome.detail;
+    if (outcome.accepted) {
+      ack.accepted = 1;
+    } else {
+      ack.status = AckStatus::PartiallyAccepted;
+      ack.duplicates = 1;
+    }
+    ack.counted = outcome.produced_delta ? 1 : 0;
+    ack.delta = outcome.delta;
+    ack.discontinuity = outcome.discontinuity ? 1 : 0;
+    send_ack(session, std::move(ack));
   }
 
   void handle_query_snapshot(Session& session, const Frame& frame) {
@@ -388,18 +566,7 @@ struct CoordinatorServer::Impl {
 
     PayloadWriter writer;
     const Status serialized = detail::write_snapshot(writer, *snapshot);
-    if (!serialized.ok()) {
-      // A partially written payload must never reach a client.
-      protocol_rejections.fetch_add(1, std::memory_order_relaxed);
-      send_ack(session, AckStatus::InternalError,
-               "snapshot serialization failed: " + serialized.describe());
-      return;
-    }
-    Frame response;
-    response.type = MessageType::SnapshotResponse;
-    response.flags = frame_flags::kResponse;
-    response.payload = writer.data();
-    detail::send_frame(session.socket, response);
+    send_response(session, MessageType::SnapshotResponse, serialized, writer);
   }
 
   void handle_query_findings(Session& session, const Frame& frame) {
@@ -437,17 +604,7 @@ struct CoordinatorServer::Impl {
         serialized = detail::write_finding(writer, findings.value()[i]);
       }
     }
-    if (!serialized.ok()) {
-      protocol_rejections.fetch_add(1, std::memory_order_relaxed);
-      send_ack(session, AckStatus::InternalError,
-               "finding serialization failed: " + serialized.describe());
-      return;
-    }
-    Frame response;
-    response.type = MessageType::FindingsResponse;
-    response.flags = frame_flags::kResponse;
-    response.payload = writer.data();
-    detail::send_frame(session.socket, response);
+    send_response(session, MessageType::FindingsResponse, serialized, writer);
   }
 
   void handle_query_attribution(Session& session, const Frame& frame) {
@@ -469,18 +626,10 @@ struct CoordinatorServer::Impl {
       return;
     }
     const Result<AttributionResult> attribution = observatory.attribute_region(parsed.value());
-    Frame response;
-    response.type = MessageType::AttributionResponse;
-    response.flags = frame_flags::kResponse;
     PayloadWriter writer;
-    if (!attribution.ok()) {
-      AttributionResult empty;
-      detail::write_attribution(writer, empty);
-    } else {
-      detail::write_attribution(writer, attribution.value());
-    }
-    response.payload = writer.data();
-    detail::send_frame(session.socket, response);
+    const Status serialized = detail::write_attribution(
+        writer, attribution.ok() ? attribution.value() : AttributionResult{});
+    send_response(session, MessageType::AttributionResponse, serialized, writer);
   }
 
   void handle_register_resource(Session& session, const Frame& frame) {
@@ -500,40 +649,41 @@ struct CoordinatorServer::Impl {
       case ResourceKind::Node: {
         const Result<NodeRecord> record = detail::read_node(reader);
         if (!record.ok()) { fail_session(session, record.code(), record.error().describe()); return; }
+        if (!fully_read(session, reader, "REGISTER_RESOURCE")) return;
         registration = observatory.register_node(record.value());
         break;
       }
       case ResourceKind::Processor: {
         const Result<ProcessorRecord> record = detail::read_processor(reader);
         if (!record.ok()) { fail_session(session, record.code(), record.error().describe()); return; }
+        if (!fully_read(session, reader, "REGISTER_RESOURCE")) return;
         registration = observatory.register_processor(record.value());
         break;
       }
       case ResourceKind::Accelerator: {
         const Result<AcceleratorRecord> record = detail::read_accelerator(reader);
         if (!record.ok()) { fail_session(session, record.code(), record.error().describe()); return; }
+        if (!fully_read(session, reader, "REGISTER_RESOURCE")) return;
         registration = observatory.register_accelerator(record.value());
         break;
       }
       case ResourceKind::MemoryDomain: {
         const Result<MemoryDomainRecord> record = detail::read_memory_domain(reader);
         if (!record.ok()) { fail_session(session, record.code(), record.error().describe()); return; }
+        if (!fully_read(session, reader, "REGISTER_RESOURCE")) return;
         registration = observatory.register_memory_domain(record.value());
         break;
       }
       case ResourceKind::CoherenceDomain: {
         const Result<CoherenceDomainRecord> record = detail::read_coherence_domain(reader);
         if (!record.ok()) { fail_session(session, record.code(), record.error().describe()); return; }
+        if (!fully_read(session, reader, "REGISTER_RESOURCE")) return;
         registration = observatory.register_coherence_domain(record.value());
         break;
       }
       case ResourceKind::Unknown:
         fail_session(session, ErrorCode::InvalidArgument, "unknown resource kind");
         return;
-    }
-    if (!reader.exhausted()) {
-      fail_session(session, ErrorCode::TrailingBytes, "trailing bytes in REGISTER_RESOURCE");
-      return;
     }
     if (!registration.ok()) {
       send_ack(session, ack_status_for(registration.code()), registration.describe());
@@ -643,7 +793,8 @@ struct CoordinatorServer::Impl {
       send_ack(session, ack_status_for(generation.code()), generation.error().describe());
       return;
     }
-    send_ack(session, AckStatus::Accepted, "topology generation advanced");
+    send_ack(session, AckStatus::Accepted, "topology generation advanced",
+             generation.value().value());
   }
 
   void handle_retire_region(Session& session, const Frame& frame) {
@@ -695,22 +846,36 @@ struct CoordinatorServer::Impl {
 
   // ---- I/O loop --------------------------------------------------------
 
+  /// Sessions that count against the bound.  Called with sessions_mutex held.
+  std::size_t active_sessions() const {
+    std::size_t active = 0;
+    for (const auto& entry : sessions) {
+      active += entry.second.refused ? 0u : 1u;
+    }
+    return active;
+  }
+
   Status accept_connection() {
     Result<Socket> accepted = detail::tcp_accept(listener);
     if (!accepted.ok()) {
       return Status(accepted.error());
     }
-    std::size_t count = 0;
+    std::size_t active = 0;
+    std::size_t open = 0;
     {
       const std::lock_guard<std::mutex> lock(sessions_mutex);
-      count = sessions.size();
+      active = active_sessions();
+      open = sessions.size();
     }
-    if (count >= options.max_connections) {
+    const bool refused = active >= options.max_connections;
+    if (refused && open - active >= kRefusalSlots) {
       accepted.value().close();
       return fail(ErrorCode::Capacity, "connection capacity reached");
     }
     Session session;
     session.id = next_session_id++;
+    session.refused = refused;
+    session.refused_at = std::chrono::steady_clock::now();
     session.socket = accepted.take();
     const Result<std::string> peer = detail::socket_peer_text(session.socket);
     session.peer = peer.ok() ? peer.value() : std::string("unknown");
@@ -719,6 +884,7 @@ struct CoordinatorServer::Impl {
     {
       const std::lock_guard<std::mutex> lock(sessions_mutex);
       sessions.emplace(session.id, std::move(session));
+      connection_count.store(active_sessions(), std::memory_order_relaxed);
     }
     return Status();
   }
@@ -797,6 +963,7 @@ struct CoordinatorServer::Impl {
   void erase_session(std::uint64_t id) {
     const std::lock_guard<std::mutex> lock(sessions_mutex);
     sessions.erase(id);
+    connection_count.store(active_sessions(), std::memory_order_relaxed);
   }
 
   void io_loop() {
@@ -814,6 +981,7 @@ struct CoordinatorServer::Impl {
       }
       for (std::uint64_t id : ready) {
         bool readable = false;
+        bool abandoned = false;
         {
           const std::lock_guard<std::mutex> lock(sessions_mutex);
           const auto it = sessions.find(id);
@@ -822,18 +990,21 @@ struct CoordinatorServer::Impl {
           }
           const Result<bool> probe = detail::socket_is_readable(it->second.socket, 0);
           readable = probe.ok() && probe.value();
+          abandoned = it->second.refused && !readable &&
+                      std::chrono::steady_clock::now() - it->second.refused_at > kRefusalPatience;
         }
         if (readable) {
           service_session(id);
+        } else if (abandoned) {
+          erase_session(id);
         }
       }
-      {
-        const std::lock_guard<std::mutex> lock(sessions_mutex);
-        connection_count.store(sessions.size(), std::memory_order_relaxed);
-      }
+      apply_due_fences();
       std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
     }
     // Close every remaining session and fence their publishers.
+    draining = true;
+    apply_due_fences();
     std::vector<std::uint64_t> remaining;
     {
       const std::lock_guard<std::mutex> lock(sessions_mutex);
@@ -871,13 +1042,7 @@ Status CoordinatorServer::start() {
   if (!initialized.ok()) {
     return initialized;
   }
-  if (impl_->options.load_on_start && !impl_->options.state_path.empty()) {
-    const Result<PersistenceReport> loaded = impl_->observatory.load_state(
-        impl_->options.state_path, impl_->options.persistence);
-    if (!loaded.ok() && loaded.code() != ErrorCode::NotFound) {
-      return Status(loaded.error());
-    }
-  }
+  // The port comes first: a start that cannot listen changes no state.
   Result<Socket> listener =
       detail::tcp_listen(impl_->options.bind_host, impl_->options.port,
                          impl_->options.max_connections);
@@ -888,6 +1053,21 @@ Status CoordinatorServer::start() {
   if (!port.ok()) {
     return Status(port.error());
   }
+  if (impl_->options.load_on_start && !impl_->options.state_path.empty()) {
+    const Result<PersistenceReport> loaded = impl_->observatory.load_state(
+        impl_->options.state_path, impl_->options.persistence);
+    if (!loaded.ok() && loaded.code() != ErrorCode::NotFound) {
+      return Status(loaded.error());
+    }
+    // The epoch is on disk before anyone learns it.  Otherwise a coordinator
+    // that dies before its first save would hand out the same epoch again.
+    const Result<PersistenceReport> saved = impl_->observatory.save_state(
+        impl_->options.state_path, impl_->options.persistence);
+    if (!saved.ok()) {
+      return Status(saved.error());
+    }
+  }
+  impl_->draining = false;
   impl_->listener = listener.take();
   impl_->endpoint = impl_->options.bind_host + ":" + detail::format_u64(port.value());
   impl_->stop_requested.store(false, std::memory_order_relaxed);

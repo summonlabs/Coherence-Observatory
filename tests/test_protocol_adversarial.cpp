@@ -51,13 +51,13 @@ class Harness {
   }
 
   bool connect_raw() {
-    Result<detail::Socket> socket = detail::tcp_connect("127.0.0.1", server_->port(), 4000);
+    Result<detail::Socket> socket = detail::tcp_connect("127.0.0.1", server_->port(), 0);
     if (!socket.ok()) {
       return false;
     }
     socket_ = std::make_unique<detail::Socket>(socket.take());
     buffer_.clear();
-    return detail::socket_set_timeouts(*socket_, 4000, 4000).ok();
+    return detail::socket_set_timeouts(*socket_, 0, 0).ok();
   }
 
   bool send_bytes(const std::vector<std::uint8_t>& data) {
@@ -445,9 +445,15 @@ CO_TEST(protocol_connection_close_fences_the_publisher) {
   MessageType type = MessageType::Hello;
   CO_CHECK(harness.read(&payload, &type) == Harness::ReadResult::Frame);
 
-  // Force a protocol error so the coordinator closes the connection.
-  CO_CHECK(harness.send_bytes(std::vector<std::uint8_t>(4, 0)));
-  harness.read(&payload, &type);
+  // Force a protocol error so the coordinator closes the connection.  It takes
+  // a whole header: the coordinator waits for the rest of a shorter one.
+  CO_CHECK(harness.send_bytes(std::vector<std::uint8_t>(Limits::kFrameHeaderSize, 0)));
+  Harness::ReadResult ended = harness.read(&payload, &type);
+  if (ended == Harness::ReadResult::Frame) {
+    CO_CHECK(type == MessageType::Error);
+    ended = harness.read(&payload, &type);
+  }
+  CO_CHECK(ended != Harness::ReadResult::Frame);
   harness.close_socket();
 
   // The in-process publisher registered above was not tied to a session, so it

@@ -18,7 +18,7 @@ struct AddResult {
   std::uint64_t value = 0;
   bool overflowed = false;
   /// True when the mathematical result exceeds the representable range and
-  /// ef value holds the saturated result.
+  /// \ref value holds the saturated result.
   bool saturated() const noexcept { return overflowed; }
 };
 

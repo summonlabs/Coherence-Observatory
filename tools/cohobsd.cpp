@@ -10,13 +10,16 @@
 // tests can discover an ephemeral port.
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -42,10 +45,19 @@ namespace {
 
 #if defined(_WIN32)
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_stopped{false};
 
 BOOL WINAPI console_handler(DWORD signal) {
-  if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT || signal == CTRL_CLOSE_EVENT) {
+  if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT) {
     g_stop.store(true);
+    return TRUE;
+  }
+  if (signal == CTRL_CLOSE_EVENT || signal == CTRL_SHUTDOWN_EVENT || signal == CTRL_LOGOFF_EVENT) {
+    // The process ends as soon as this returns, so the state is saved first.
+    g_stop.store(true);
+    while (!g_stopped.load()) {
+      Sleep(10);
+    }
     return TRUE;
   }
   return FALSE;
@@ -67,6 +79,77 @@ std::FILE* open_for_write(const std::string& path) {
   file = std::fopen(path.c_str(), "wb");
 #endif
   return file;
+}
+
+/// Reads a whole unsigned number, decimal or 0x hexadecimal.
+bool parse_number(const std::string& text, std::uint64_t max, std::uint64_t* value) {
+  const bool hexadecimal = text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+  const char* begin = text.data() + (hexadecimal ? 2 : 0);
+  const char* end = text.data() + text.size();
+  std::uint64_t parsed = 0;
+  const auto [stop, error] = std::from_chars(begin, end, parsed, hexadecimal ? 16 : 10);
+  if (error != std::errc() || stop != end || parsed > max) {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+/// Reads a whole non-negative number of seconds.
+bool parse_seconds(const std::string& text, double* value) {
+  double parsed = 0.0;
+  const auto [stop, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (error != std::errc() || stop != text.data() + text.size() || !(parsed >= 0.0) ||
+      parsed > 1.0e9) {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+/// Writes a small file whole: a reader that waits for it to appear never sees
+/// it half written.
+bool write_whole_file(const std::string& path, const std::string& text) {
+  const std::string temporary = path + ".tmp";
+  std::FILE* file = open_for_write(temporary);
+  if (file == nullptr) {
+    return false;
+  }
+  const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+  const bool closed = std::fclose(file) == 0;
+  std::error_code error;
+  if (written && closed) {
+    std::filesystem::rename(temporary, path, error);
+    // A virus scanner may hold a new file for a moment.
+    for (int tries = 0; error && tries < 100; ++tries) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::filesystem::rename(temporary, path, error);
+    }
+  }
+  if (!written || !closed || error) {
+    std::filesystem::remove(temporary, error);
+    return false;
+  }
+  return true;
+}
+
+/// Provenance of the publisher that hosts the collectors.  It is what they all
+/// share; a mixture claims neither REAL nor SYNTHETIC.
+sol::coherence::Provenance host_provenance(const std::vector<std::string>& collectors,
+                                           bool trace) {
+  bool synthetic = false;
+  bool real = false;
+  for (const std::string& name : collectors) {
+    (name == "synthetic" ? synthetic : real) = true;
+  }
+  if (synthetic && !real && !trace) {
+    return sol::coherence::Provenance::SyntheticBackend;
+  }
+  if (real && !synthetic && !trace) {
+    return sol::coherence::Provenance::ApplicationInstrumentation;
+  }
+  return synthetic || real ? sol::coherence::Provenance::Unknown
+                           : sol::coherence::Provenance::ImportedTrace;
 }
 
 void print_usage() {
@@ -104,8 +187,18 @@ int main(int argc, char** argv) {
 
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    auto next = [&i, argc, argv]() -> std::string {
-      return i + 1 < argc ? std::string(argv[++i]) : std::string();
+    bool valid = true;
+    auto next = [&i, &valid, argc, argv]() -> std::string {
+      if (i + 1 >= argc) {
+        valid = false;
+        return std::string();
+      }
+      return std::string(argv[++i]);
+    };
+    auto number = [&next, &valid](std::uint64_t max) {
+      std::uint64_t value = 0;
+      valid = parse_number(next(), max, &value) && valid;
+      return value;
     };
     if (argument == "--help" || argument == "-h") {
       print_usage();
@@ -117,7 +210,7 @@ int main(int argc, char** argv) {
     } else if (argument == "--host") {
       options.bind_host = next();
     } else if (argument == "--port") {
-      options.port = static_cast<std::uint16_t>(std::strtoul(next().c_str(), nullptr, 10));
+      options.port = static_cast<std::uint16_t>(number(65535));
     } else if (argument == "--state") {
       options.state_path = next();
     } else if (argument == "--no-load") {
@@ -126,14 +219,16 @@ int main(int argc, char** argv) {
       options.save_on_shutdown = false;
     } else if (argument == "--collect") {
       collectors.push_back(next());
+      valid = valid && (collectors.back() == "synthetic" || collectors.back() == "cpu-os" ||
+                        collectors.back() == "nvidia");
     } else if (argument == "--trace") {
       trace_path = next();
     } else if (argument == "--endpoint-file") {
       endpoint_file = next();
     } else if (argument == "--seed") {
-      seed = std::strtoull(next().c_str(), nullptr, 0);
+      seed = number(~0ull);
     } else if (argument == "--run-seconds") {
-      run_seconds = std::strtod(next().c_str(), nullptr);
+      valid = parse_seconds(next(), &run_seconds) && valid;
     } else if (argument == "--cpu-workload") {
       cpu_workload = true;
     } else if (argument == "--gpu-workload") {
@@ -141,6 +236,10 @@ int main(int argc, char** argv) {
     } else {
       std::cerr << "error: unknown option '" << argument << "'\n";
       print_usage();
+      return 2;
+    }
+    if (!valid) {
+      std::cerr << "error: missing or invalid value for " << argument << "\n";
       return 2;
     }
   }
@@ -153,13 +252,6 @@ int main(int argc, char** argv) {
   }
 
   std::cout << "listening " << options.bind_host << ":" << server.port() << std::endl;
-  if (!endpoint_file.empty()) {
-    if (std::FILE* file = open_for_write(endpoint_file)) {
-      const std::string text = options.bind_host + ":" + std::to_string(server.port()) + "\n";
-      std::fwrite(text.data(), 1, text.size(), file);
-      std::fclose(file);
-    }
-  }
 
   std::unique_ptr<sol::coherence::LocalPublisherHost> host;
   sol::coherence::CollectorRunner runner;
@@ -170,8 +262,7 @@ int main(int argc, char** argv) {
     registration.observer = sol::coherence::ObserverId{"observer.local"};
     registration.node = sol::coherence::NodeId{"node.local"};
     registration.display_name = "in-process collector host";
-    registration.provenance = collectors.empty() ? sol::coherence::Provenance::ImportedTrace
-                                                 : sol::coherence::Provenance::SyntheticBackend;
+    registration.provenance = host_provenance(collectors, !trace_path.empty());
     host = std::make_unique<sol::coherence::LocalPublisherHost>(server.observatory(), registration);
     const sol::coherence::Status host_started = host->start();
     if (!host_started.ok()) {
@@ -213,6 +304,16 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Written last: whoever waits for this file finds the collectors registered.
+  if (!endpoint_file.empty() &&
+      !write_whole_file(endpoint_file,
+                        options.bind_host + ":" + std::to_string(server.port()) + "\n")) {
+    std::cerr << "error: cannot write endpoint file '" << endpoint_file << "'\n";
+    runner.stop();
+    server.stop();
+    return 3;
+  }
+
 #if defined(_WIN32)
   SetConsoleCtrlHandler(console_handler, TRUE);
 #else
@@ -234,6 +335,9 @@ int main(int argc, char** argv) {
 
   runner.stop();
   const sol::coherence::Status stopped = server.stop();
+#if defined(_WIN32)
+  g_stopped.store(true);
+#endif
   std::cout << "stopped" << std::endl;
   if (!stopped.ok()) {
     std::cerr << "error: " << stopped.describe() << "\n";

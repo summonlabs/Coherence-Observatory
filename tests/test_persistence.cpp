@@ -21,7 +21,7 @@ using namespace sol::coherence;
 namespace fs = std::filesystem;
 
 fs::path scratch(const std::string& name) {
-  const fs::path directory = fs::temp_directory_path() / "cohobs-tests";
+  const fs::path directory = cotest::work_directory() / "persistence";
   std::error_code ignored;
   fs::create_directories(directory, ignored);
   const fs::path path = directory / name;

@@ -297,6 +297,8 @@ AckStatus ack_status_for(ErrorCode code) noexcept {
     case ErrorCode::Capacity:
     case ErrorCode::TooMany: return AckStatus::Capacity;
     case ErrorCode::UnsupportedCapability: return AckStatus::Unsupported;
+    case ErrorCode::Conflict: return AckStatus::Rejected;
+    case ErrorCode::IoError: return AckStatus::InternalError;
     case ErrorCode::InvalidMagic:
     case ErrorCode::UnsupportedVersion:
     case ErrorCode::UnknownMessageType:
@@ -308,7 +310,6 @@ AckStatus ack_status_for(ErrorCode code) noexcept {
     case ErrorCode::InvalidArgument:
     case ErrorCode::OutOfRange:
     case ErrorCode::TooLarge:
-    case ErrorCode::Conflict:
     case ErrorCode::NotFound:
     case ErrorCode::AlreadyExists:
     case ErrorCode::Duplicate:
@@ -316,7 +317,6 @@ AckStatus ack_status_for(ErrorCode code) noexcept {
     case ErrorCode::Saturated:
     case ErrorCode::Busy:
     case ErrorCode::Shutdown:
-    case ErrorCode::IoError:
     case ErrorCode::ConnectionClosed:
     case ErrorCode::Internal:
     case ErrorCode::PrecisionInsufficient:

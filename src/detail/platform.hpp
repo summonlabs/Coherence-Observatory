@@ -23,12 +23,19 @@ namespace sol::coherence::detail {
 /// Reads at most \p max_bytes from \p path.
 ///
 /// The file is rejected outright when it is larger than the bound or cannot be
-/// opened; nothing is partially read into the result.
+/// opened; nothing is partially read into the result.  NotFound is reported
+/// only when no file exists there: one that is present but cannot be read is
+/// an IoError, so a caller never mistakes it for a first start.
 Result<std::vector<std::uint8_t>> read_file_bounded(const std::filesystem::path& path,
                                                     std::uint64_t max_bytes);
 
+/// Writes \p data to \p path in place and forces it to the device.
+Status write_file(const std::filesystem::path& path, const std::uint8_t* data,
+                  std::size_t size);
+
 /// Writes \p data to \p path through a sibling temporary file, then replaces
-/// the destination atomically.  The temporary file is removed on failure.
+/// the destination atomically.  Success means the replacement is on the
+/// device.  The temporary file is removed on failure.
 Status write_file_atomic(const std::filesystem::path& path, const std::uint8_t* data,
                          std::size_t size);
 
@@ -97,6 +104,12 @@ Result<std::size_t> socket_recv_some(const Socket& socket, std::uint8_t* buffer,
 /// \p timeout_ms of 0 polls.  Returns the number of ready sockets.
 Result<std::size_t> socket_wait_readable(const std::vector<const Socket*>& sockets,
                                          std::uint32_t timeout_ms);
+
+/// Ends the sending side and discards what the peer sent already.  Closing with
+/// unread input resets the connection, which can destroy the answer that is
+/// still on its way.
+void socket_finish(const Socket& socket) noexcept;
+
 
 /// True when p socket has readable data within p timeout_ms.
 Result<bool> socket_is_readable(const Socket& socket, std::uint32_t timeout_ms);

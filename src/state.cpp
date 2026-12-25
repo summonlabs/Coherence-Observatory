@@ -27,17 +27,6 @@ bool is_region_relevant(EventType type) noexcept {
          type == EventType::MemoryDomainTransfer;
 }
 
-/// Outcomes whose evidence is current and therefore counts.
-bool counts_as_current_evidence(AttributionOutcome outcome) noexcept {
-  switch (outcome) {
-    case AttributionOutcome::StaleEvidence:
-    case AttributionOutcome::Unsupported:
-      return false;
-    default:
-      return true;
-  }
-}
-
 void hash_bucket(std::uint64_t& h, const AggregateKey& key, const AggregateValue& value) {
   h = fnv1a_u64(h, static_cast<std::uint64_t>(key.dimension));
   h = fnv1a_str(h, key.value);
@@ -54,6 +43,51 @@ void hash_bucket(std::uint64_t& h, const AggregateKey& key, const AggregateValue
 }
 
 }  // namespace
+
+bool counts_as_current_evidence(AttributionOutcome outcome) noexcept {
+  switch (outcome) {
+    case AttributionOutcome::StaleEvidence:
+    case AttributionOutcome::Unsupported:
+      return false;
+    default:
+      return true;
+  }
+}
+
+void store_watermark(State& state, PublisherWatermark watermark) {
+  const std::string stored = boot_key(watermark.publisher, watermark.boot);
+  state.watermarks[stored] = std::move(watermark);
+  while (state.watermarks.size() > Limits::kMaxPublisherWatermarks) {
+    auto victim = state.watermarks.end();
+    for (auto it = state.watermarks.begin(); it != state.watermarks.end(); ++it) {
+      if (it->first != stored && (victim == state.watermarks.end() ||
+                                  it->second.last_seen_ns < victim->second.last_seen_ns)) {
+        victim = it;
+      }
+    }
+    state.watermarks.erase(victim);
+    ++state.loss.evicted_history_records;
+  }
+}
+
+void discard_superseded_region_evidence(State& state, const RegionRecord& record) {
+  const std::string id = record.id.str();
+  const std::uint64_t discarded =
+      state.aggregates.erase(AggregateKey{AggregateDimension::Region, id});
+  if (state.region_evidence.erase(id) != 0) {
+    std::erase(state.region_evidence_order, id);
+  }
+  if (discarded != 0) {
+    StaleEvidenceRecord stale;
+    stale.kind = StaleEvidenceRecord::Kind::StaleGeneration;
+    stale.region = record.id;
+    stale.observed_at_ns = monotonic_now_ns();
+    stale.detail = format_u64(discarded) +
+                   " observations of a superseded region generation left the current region "
+                   "aggregate at generation " + format_u64(record.generation.value());
+    record_stale(state, std::move(stale));
+  }
+}
 
 void record_stale(State& state, StaleEvidenceRecord record) {
   // A recorded detail is bounded here so that a long human-readable string can
@@ -200,7 +234,7 @@ std::uint64_t state_fingerprint(const State& state) {
     h = fnv1a_u64(h, entry.second.retired ? 1u : 0u);
   }
   for (const auto& entry : state.regions) {
-    h = region_identity_fingerprint(entry.second);
+    h = fnv1a_u64(h, region_identity_fingerprint(entry.second));
   }
   h = fnv1a_u64(h, state.topology.links.size());
   for (const TopologyLink& link : state.topology.links) {

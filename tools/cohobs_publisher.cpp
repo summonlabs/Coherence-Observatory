@@ -9,11 +9,13 @@
 // own publisher and boot identity, publishes a deterministic scenario and then
 // optionally stays alive so that a supervisor can kill it.
 
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -35,6 +37,44 @@ std::FILE* open_for_write(const std::string& path) {
   file = std::fopen(path.c_str(), "wb");
 #endif
   return file;
+}
+
+/// Reads a whole unsigned number, decimal or 0x hexadecimal.
+bool parse_number(const std::string& text, std::uint64_t max, std::uint64_t* value) {
+  const bool hexadecimal = text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+  const char* begin = text.data() + (hexadecimal ? 2 : 0);
+  const char* end = text.data() + text.size();
+  std::uint64_t parsed = 0;
+  const auto [stop, error] = std::from_chars(begin, end, parsed, hexadecimal ? 16 : 10);
+  if (error != std::errc() || stop != end || parsed > max) {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+/// Reads a whole non-negative number of seconds.
+bool parse_seconds(const std::string& text, double* value) {
+  double parsed = 0.0;
+  const auto [stop, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (error != std::errc() || stop != text.data() + text.size() || !(parsed >= 0.0) ||
+      parsed > 1.0e9) {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+/// Kind of a synthetic resource, from its identity prefix.  A reference that
+/// states the wrong kind resolves to nothing and is stale.
+sol::coherence::ResourceKind kind_of(const std::string& id) {
+  if (id.rfind("cpu.", 0) == 0) {
+    return sol::coherence::ResourceKind::Processor;
+  }
+  if (id.rfind("acc.", 0) == 0) {
+    return sol::coherence::ResourceKind::Accelerator;
+  }
+  return sol::coherence::ResourceKind::MemoryDomain;
 }
 
 void print_usage() {
@@ -70,8 +110,18 @@ int main(int argc, char** argv) {
 
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    auto next = [&i, argc, argv]() -> std::string {
-      return i + 1 < argc ? std::string(argv[++i]) : std::string();
+    bool valid = true;
+    auto next = [&i, &valid, argc, argv]() -> std::string {
+      if (i + 1 >= argc) {
+        valid = false;
+        return std::string();
+      }
+      return std::string(argv[++i]);
+    };
+    auto number = [&next, &valid]() {
+      std::uint64_t value = 0;
+      valid = parse_number(next(), ~0ull, &value) && valid;
+      return value;
     };
     if (argument == "--help" || argument == "-h") {
       print_usage();
@@ -86,17 +136,17 @@ int main(int argc, char** argv) {
     } else if (argument == "--scenario") {
       scenario = next();
     } else if (argument == "--count") {
-      count = std::strtoull(next().c_str(), nullptr, 10);
+      count = number();
     } else if (argument == "--boot") {
-      boot = std::strtoull(next().c_str(), nullptr, 0);
+      boot = number();
     } else if (argument == "--boot-file") {
       boot_file = next();
     } else if (argument == "--ready-file") {
       ready_file = next();
     } else if (argument == "--hold") {
-      hold_seconds = std::strtod(next().c_str(), nullptr);
+      valid = parse_seconds(next(), &hold_seconds) && valid;
     } else if (argument == "--seed") {
-      seed = std::strtoull(next().c_str(), nullptr, 0);
+      seed = number();
     } else if (argument == "--publish-counters") {
       publish_counters = true;
     } else if (argument == "--verbose") {
@@ -104,6 +154,10 @@ int main(int argc, char** argv) {
     } else {
       std::cerr << "error: unknown option '" << argument << "'\n";
       print_usage();
+      return 2;
+    }
+    if (!valid) {
+      std::cerr << "error: missing or invalid value for " << argument << "\n";
       return 2;
     }
   }
@@ -122,14 +176,24 @@ int main(int argc, char** argv) {
       return 2;
     }
     host = endpoint.substr(0, colon);
-    port = static_cast<std::uint16_t>(std::strtoul(endpoint.substr(colon + 1).c_str(),
-                                                   nullptr, 10));
+    std::uint64_t parsed_port = 0;
+    if (!parse_number(endpoint.substr(colon + 1), 65535, &parsed_port) || parsed_port == 0) {
+      std::cerr << "error: endpoint port must be between 1 and 65535\n";
+      return 2;
+    }
+    port = static_cast<std::uint16_t>(parsed_port);
   }
 
   const sol::coherence::Result<sol::coherence::SyntheticPreset> preset =
       sol::coherence::parse_synthetic_preset(scenario);
   if (!preset.ok()) {
     std::cerr << "error: " << preset.describe() << "\n";
+    return 2;
+  }
+  const sol::coherence::Result<sol::coherence::PublisherId> publisher_id =
+      sol::coherence::PublisherId::parse(publisher);
+  if (!publisher_id.ok()) {
+    std::cerr << "error: " << publisher_id.describe() << "\n";
     return 2;
   }
   sol::coherence::SyntheticConfig config = sol::coherence::make_preset_config(preset.value(), seed);
@@ -143,7 +207,7 @@ int main(int argc, char** argv) {
   client_options.client_name = publisher;
 
   sol::coherence::PublisherRegistration registration;
-  registration.id = sol::coherence::PublisherId{publisher};
+  registration.id = publisher_id.value();
   registration.boot = boot == 0 ? sol::coherence::make_publisher_boot_id()
                                 : sol::coherence::PublisherBootId{boot};
   registration.observer = sol::coherence::ObserverId{"observer.remote"};
@@ -190,6 +254,7 @@ int main(int argc, char** argv) {
   sol::coherence::Nanos clock = sol::coherence::monotonic_now_ns();
   std::uint64_t published = 0;
   std::uint64_t rejected = 0;
+  std::uint64_t counter_raw = 0;
   for (std::uint64_t index = 0; index < count; ++index) {
     const sol::coherence::SyntheticStep& step = script[index % script.size()];
     sol::coherence::Observation observation;
@@ -214,15 +279,14 @@ int main(int argc, char** argv) {
     }
     if (!step.source.empty()) {
       sol::coherence::ResourceRef source;
-      source.kind = step.source.rfind("cpu.", 0) == 0 ? sol::coherence::ResourceKind::Processor
-                                                      : sol::coherence::ResourceKind::Accelerator;
+      source.kind = kind_of(step.source);
       source.id = sol::coherence::ResourceId{step.source};
       source.generation = 1;
       observation.source = source;
     }
     if (!step.target.empty()) {
       sol::coherence::ResourceRef target;
-      target.kind = sol::coherence::ResourceKind::MemoryDomain;
+      target.kind = kind_of(step.target);
       target.id = sol::coherence::ResourceId{step.target};
       target.generation = 1;
       observation.target = target;
@@ -237,6 +301,33 @@ int main(int argc, char** argv) {
       }
     } else {
       ++published;
+    }
+
+    if (config.publish_counters) {
+      counter_raw += config.counter_increment;
+      sol::coherence::CounterPublication sample;
+      sample.counter = sol::coherence::CounterId{config.counter_id};
+      sample.mapped_type = config.counter_mapped_type;
+      sample.kind = config.counter_kind;
+      sample.scope = config.counter_scope;
+      sample.width_bits = config.counter_width_bits;
+      sample.generation = sol::coherence::CounterGeneration{1};
+      sample.raw_value = counter_raw;
+      sample.bytes_per_unit = config.counter_bytes_per_unit;
+      sample.timestamp_ns = clock;
+      sample.provenance = sol::coherence::Provenance::SyntheticBackend;
+      sample.granularity = sol::coherence::EvidenceGranularity::Device;
+      sample.topology_generation = remote_publisher.topology_generation();
+      sol::coherence::ResourceRef device;
+      device.kind = sol::coherence::ResourceKind::Accelerator;
+      device.id = sol::coherence::ResourceId{"acc.synthetic.a"};
+      device.generation = 1;
+      sample.source = device;
+      const sol::coherence::Result<sol::coherence::CounterOutcome> counted =
+          remote_publisher.publish_counter(std::move(sample));
+      if (!counted.ok() || !counted.value().accepted) {
+        ++rejected;
+      }
     }
   }
   std::cout << "published " << published << " rejected " << rejected << std::endl;

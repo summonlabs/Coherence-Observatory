@@ -152,6 +152,9 @@ class COHERENCE_API AggregateStore {
 
   void clear() noexcept;
 
+  /// Removes one bucket.  Returns the observations it held.
+  std::uint64_t erase(const AggregateKey& key);
+
   /// Replaces the bucket set verbatim.  Used only by durable recovery, which
   /// must restore recorded totals exactly rather than recompute them.
   void restore(std::map<AggregateKey, AggregateValue> buckets);

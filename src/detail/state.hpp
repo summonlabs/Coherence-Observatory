@@ -40,14 +40,14 @@ struct PublisherState {
   bool has_watermark = false;
   /// Highest sequence accepted.
   std::uint64_t high_watermark = 0;
-  /// True when the watermark was restored from durable state.  Every sequence
-  /// at or below it was already accepted by a previous coordinator
+  /// Watermark restored from durable state, zero when there is none.  Every
+  /// sequence at or below it was already accepted by a previous coordinator
   /// incarnation, so re-sending one is a replay and is never merely "late".
-  bool durable_watermark = false;
+  std::uint64_t durable_floor = 0;
   /// Sequences inside the retention window mapped to their content hash.
+  /// Entries leave the map when they fall below the window floor, so a
+  /// sequence the window still covers is never forgotten.
   std::map<std::uint64_t, std::uint64_t> window;
-  /// FIFO order of window entries for bounded eviction.
-  std::deque<std::uint64_t> window_order;
   /// Recently seen event ids mapped to their content hash.
   std::map<std::uint64_t, std::uint64_t> recent_event_ids;
   std::deque<std::uint64_t> recent_event_order;
@@ -89,6 +89,8 @@ struct CounterState {
 
   bool has_last = false;
   std::uint64_t last_raw = 0;
+  /// Newest publisher sequence this counter was sampled at.
+  std::uint64_t last_sequence = 0;
   std::uint64_t accumulated = 0;
   bool saturated = false;
   std::uint64_t samples = 0;
@@ -209,6 +211,18 @@ bool resource_is_current(const State& state, const ResourceRef& ref);
 
 /// Bumps the topology generation, invalidating locality bindings.
 TopologyGeneration bump_topology(State& state, std::string reason);
+
+/// Stores a replay watermark.  At capacity the watermark that was used longest
+/// ago is evicted and counted as evidence loss; the one just stored is kept.
+void store_watermark(State& state, PublisherWatermark watermark);
+
+/// Drops the current aggregate and the pattern samples of a region whose
+/// generation was superseded: they describe the previous generation and must
+/// never be attributed to its replacement.
+void discard_superseded_region_evidence(State& state, const RegionRecord& record);
+
+/// True when evidence with this outcome is current and therefore counts.
+bool counts_as_current_evidence(AttributionOutcome outcome) noexcept;
 
 // ---- Evidence application ---------------------------------------------
 

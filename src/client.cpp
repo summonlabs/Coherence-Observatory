@@ -8,6 +8,7 @@
 
 #include "coherence/client.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -18,6 +19,8 @@
 #include "detail/platform.hpp"
 #if defined(_WIN32)
 #include <process.h>
+#else
+#include <unistd.h>
 #endif
 #include "detail/transport.hpp"
 #include "detail/wire.hpp"
@@ -41,16 +44,7 @@ std::uint8_t findings_flags(const FindingsOptions& options) {
   return flags;
 }
 
-FindingsOptions findings_options_from_flags(std::uint8_t flags) {
-  FindingsOptions options;
-  options.compute_hotspots = (flags & 0x01u) != 0;
-  options.compute_ping_pong = (flags & 0x02u) != 0;
-  options.compute_false_sharing = (flags & 0x04u) != 0;
-  options.compute_invalidation = (flags & 0x08u) != 0;
-  options.compute_remote_access = (flags & 0x10u) != 0;
-  options.include_operational = (flags & 0x20u) != 0;
-  return options;
-}
+Status ack_to_status(const AckPayload& ack);
 
 struct HelloInfo {
   CoordinatorEpoch coordinator_epoch;
@@ -81,10 +75,16 @@ Status send_hello(const Socket& socket, ClientRole role, const std::string& name
   if (!response.ok()) {
     return Status(response.error());
   }
+  PayloadReader reader(response.value().payload.data(), response.value().payload.size());
+  if (response.value().type == MessageType::Error) {
+    const Result<AckPayload> refusal = detail::read_ack(reader);
+    if (refusal.ok() && refusal.value().status != AckStatus::Accepted) {
+      return ack_to_status(refusal.value());
+    }
+  }
   if (response.value().type != MessageType::HelloAck) {
     return fail(ErrorCode::ProtocolError, "coordinator did not acknowledge HELLO");
   }
-  PayloadReader reader(response.value().payload.data(), response.value().payload.size());
   std::uint16_t version = 0;
   std::uint64_t coordinator = 0;
   std::uint64_t observation = 0;
@@ -120,6 +120,9 @@ Status send_hello(const Socket& socket, ClientRole role, const std::string& name
 }
 
 /// Sends a frame and reads the acknowledgement.
+///
+/// After any failure the stream may still hold the answer to this request, so
+/// the caller must drop the connection before it sends another one.
 Result<AckPayload> exchange(const Socket& socket, std::vector<std::uint8_t>& buffer,
                             const Frame& request) {
   const Status sent = detail::send_frame(socket, request);
@@ -170,6 +173,34 @@ Status ack_to_status(const AckPayload& ack) {
   return fail(code, ack.detail);
 }
 
+/// Gives \p sequence the next free value when the caller left it unset and
+/// moves \p next past whatever is used.
+void assign_sequence(EventSequence& sequence, EventSequence& next) noexcept {
+  if (sequence.is_zero()) {
+    sequence = next;
+  }
+  if (sequence >= next) {
+    next = sequence.next();
+  }
+}
+
+/// Counts what the coordinator refused.
+void account_loss(LossReport& loss, const AckPayload& ack) noexcept {
+  loss.missing_sequences = checked_add(loss.missing_sequences, ack.missing).value;
+  loss.rejected_duplicates += ack.duplicates;
+  switch (ack.status) {
+    case AckStatus::Accepted: break;
+    case AckStatus::PartiallyAccepted: loss.rejected_observations += ack.rejected; break;
+    case AckStatus::Rejected: loss.rejected_conflicting_duplicates += 1; break;
+    case AckStatus::StaleSequence: loss.rejected_stale_sequences += 1; break;
+    case AckStatus::Unauthorized:
+    case AckStatus::StaleEpoch:
+    case AckStatus::StaleBoot: loss.rejected_unauthorized += 1; break;
+    case AckStatus::Capacity: loss.rejected_overflow += 1; break;
+    default: loss.rejected_malformed += 1; break;
+  }
+}
+
 std::uint64_t process_identity() noexcept {
 #if defined(_WIN32)
   return static_cast<std::uint64_t>(::_getpid());
@@ -213,7 +244,20 @@ class BaseClient {
       socket_.close();
       return hello;
     }
+    const Status timeouts = detail::socket_set_timeouts(socket_, options.receive_timeout_ms,
+                                                        options.connect_timeout_ms);
+    if (!timeouts.ok()) {
+      socket_.close();
+      return timeouts;
+    }
     return Status();
+  }
+
+  /// Ends a connection whose stream can no longer be trusted: a late answer to
+  /// one request must never be read as the answer to the next.
+  void drop() noexcept {
+    socket_.close();
+    buffer_.clear();
   }
 
   Socket socket_;
@@ -261,6 +305,12 @@ Status ObservationPublisher::connect(const ClientOptions& options,
   PublisherRegistration effective = registration;
   if (effective.boot.is_zero()) {
     effective.boot = make_publisher_boot_id();
+  }
+  if (effective.evidence_generation.is_zero()) {
+    effective.evidence_generation = EvidenceGeneration{1};
+  }
+  if (effective.sampling_epoch.is_zero()) {
+    effective.sampling_epoch = SamplingEpoch{1};
   }
   const Status hello = impl_->connect_role(options, ClientRole::Publisher,
                                            effective.display_name);
@@ -322,7 +372,9 @@ PublisherBootId ObservationPublisher::publisher_boot() const {
 
 EventSequence ObservationPublisher::next_sequence() {
   const std::lock_guard<std::mutex> lock(impl_->mutex);
-  return impl_->next_sequence.next();
+  const EventSequence current = impl_->next_sequence;
+  impl_->next_sequence = current.next();
+  return current;
 }
 
 Result<IngestionOutcome> ObservationPublisher::publish(Observation observation) {
@@ -350,13 +402,11 @@ Result<IngestionOutcome> ObservationPublisher::publish(Observation observation) 
   if (observation.evidence_generation.is_zero()) {
     observation.evidence_generation = impl_->registration.evidence_generation;
   }
+  // The sequence counts as used only once the frame can be sent.
+  EventSequence next = impl_->next_sequence;
+  assign_sequence(observation.sequence, next);
   if (observation.event_id.is_zero()) {
-    observation.event_id = CoherenceEventId{impl_->next_sequence.value()};
-  }
-  if (observation.sequence.is_zero()) {
-    observation.sequence = impl_->next_sequence.next();
-  } else if (observation.sequence >= impl_->next_sequence) {
-    impl_->next_sequence = observation.sequence.next();
+    observation.event_id = CoherenceEventId{observation.sequence.value()};
   }
 
   Frame request;
@@ -372,26 +422,29 @@ Result<IngestionOutcome> ObservationPublisher::publish(Observation observation) 
     return Result<IngestionOutcome>(std::move(outcome));
   }
   request.payload = writer.data();
+  impl_->next_sequence = next;
   const Result<AckPayload> ack = exchange(impl_->socket_, impl_->buffer_, request);
   if (!ack.ok()) {
+    impl_->drop();
     impl_->connected = false;
     outcome.disposition = IngestionDisposition::Rejected;
     outcome.code = ack.code();
     outcome.detail = ack.error().describe();
     return Result<IngestionOutcome>(std::move(outcome));
   }
+  account_loss(impl_->loss, ack.value());
   outcome.detail = ack.value().detail;
   outcome.missing_sequences = ack.value().missing;
   switch (ack.value().status) {
     case AckStatus::Accepted:
-      outcome.disposition = IngestionDisposition::Accepted;
-      outcome.counted = true;
+      outcome.disposition = ack.value().late != 0 ? IngestionDisposition::AcceptedLate
+                                                  : IngestionDisposition::Accepted;
+      outcome.counted = ack.value().counted != 0;
       ++impl_->accepted;
       break;
     case AckStatus::PartiallyAccepted:
       outcome.disposition = IngestionDisposition::Duplicate;
       outcome.code = ErrorCode::Duplicate;
-      impl_->loss.rejected_duplicates += 1;
       ++impl_->rejected;
       break;
     default:
@@ -428,11 +481,8 @@ Result<CounterOutcome> ObservationPublisher::publish_counter(
   if (publication.sampling_epoch.is_zero()) {
     publication.sampling_epoch = impl_->registration.sampling_epoch;
   }
-  if (publication.sequence.is_zero()) {
-    publication.sequence = impl_->next_sequence.next();
-  } else if (publication.sequence >= impl_->next_sequence) {
-    impl_->next_sequence = publication.sequence.next();
-  }
+  EventSequence next = impl_->next_sequence;
+  assign_sequence(publication.sequence, next);
 
   Frame request;
   request.type = MessageType::PublishCounter;
@@ -446,21 +496,32 @@ Result<CounterOutcome> ObservationPublisher::publish_counter(
     return Result<CounterOutcome>(std::move(outcome));
   }
   request.payload = writer.data();
+  impl_->next_sequence = next;
   const Result<AckPayload> ack = exchange(impl_->socket_, impl_->buffer_, request);
   if (!ack.ok()) {
+    impl_->drop();
     impl_->connected = false;
     outcome.code = ack.code();
     outcome.detail = ack.error().describe();
     return Result<CounterOutcome>(std::move(outcome));
   }
+  account_loss(impl_->loss, ack.value());
+  outcome.detail = ack.value().detail;
   if (ack.value().status != AckStatus::Accepted) {
-    outcome.code = ack_to_status(ack.value()).code();
-    outcome.detail = ack.value().detail;
+    outcome.code = ack.value().status == AckStatus::PartiallyAccepted
+                       ? ErrorCode::Duplicate
+                       : ack_to_status(ack.value()).code();
     ++impl_->rejected;
     return Result<CounterOutcome>(std::move(outcome));
   }
   outcome.accepted = true;
-  outcome.detail = ack.value().detail;
+  outcome.produced_delta = ack.value().counted != 0;
+  outcome.delta = ack.value().delta;
+  outcome.discontinuity = ack.value().discontinuity != 0;
+  if (outcome.discontinuity) {
+    outcome.discontinuity_reason = ack.value().detail;
+  }
+  ++impl_->accepted;
   return Result<CounterOutcome>(std::move(outcome));
 }
 
@@ -481,6 +542,7 @@ Result<BatchOutcome> ObservationPublisher::publish_batch(
     if (!impl_->connected) {
       return fail_as<BatchOutcome>(ErrorCode::ConnectionClosed, "publisher is not connected");
     }
+    EventSequence next = impl_->next_sequence;
     for (Observation& observation : observations) {
       if (observation.source_publisher.empty()) {
         observation.source_publisher = impl_->registration.id;
@@ -498,30 +560,34 @@ Result<BatchOutcome> ObservationPublisher::publish_batch(
       if (observation.evidence_generation.is_zero()) {
         observation.evidence_generation = impl_->registration.evidence_generation;
       }
+      assign_sequence(observation.sequence, next);
       if (observation.event_id.is_zero()) {
-        observation.event_id = CoherenceEventId{impl_->next_sequence.value()};
-      }
-      if (observation.sequence.is_zero()) {
-        observation.sequence = impl_->next_sequence.next();
-      } else if (observation.sequence >= impl_->next_sequence) {
-        impl_->next_sequence = observation.sequence.next();
+        observation.event_id = CoherenceEventId{observation.sequence.value()};
       }
       const Status written = detail::write_observation(writer, observation);
       if (!written.ok()) {
         return fail_as<BatchOutcome>(written.code(), written.describe());
       }
     }
+    if (writer.data().size() > Limits::kMaxFramePayload) {
+      return fail_as<BatchOutcome>(ErrorCode::TooLarge,
+                                   "batch exceeds the frame bound; publish it in smaller parts");
+    }
+    impl_->next_sequence = next;
     request.type = MessageType::PublishBatch;
     request.flags = frame_flags::kAckRequired;
     request.frame_sequence = ++impl_->frame_sequence_;
     request.payload = writer.data();
     const Result<AckPayload> ack = exchange(impl_->socket_, impl_->buffer_, request);
     if (!ack.ok()) {
+      impl_->drop();
       impl_->connected = false;
       return fail_as<BatchOutcome>(ack.code(), ack.error().describe());
     }
-    outcome.accepted = ack.value().accepted;
-    outcome.accepted_late = ack.value().late;
+    account_loss(impl_->loss, ack.value());
+    // The acknowledgement counts late events among the accepted ones.
+    outcome.accepted_late = std::min(ack.value().late, ack.value().accepted);
+    outcome.accepted = ack.value().accepted - outcome.accepted_late;
     outcome.duplicates = ack.value().duplicates;
     outcome.rejected = ack.value().rejected;
     outcome.missing_sequences = ack.value().missing;
@@ -544,6 +610,7 @@ Status ObservationPublisher::heartbeat() {
   request.frame_sequence = ++impl_->frame_sequence_;
   const Result<AckPayload> ack = exchange(impl_->socket_, impl_->buffer_, request);
   if (!ack.ok()) {
+    impl_->drop();
     impl_->connected = false;
     return Status(ack.error());
   }
@@ -565,6 +632,38 @@ LossReport ObservationPublisher::loss_report() const {
 struct ObservationClient::Impl : public BaseClient {
   bool connected = false;
   std::mutex mutex;
+
+  /// Sends one query and reads its answer.  An answer that is missing, late or
+  /// unreadable ends the connection.
+  Result<Frame> query(const Frame& request, MessageType expected) {
+    const Status sent = detail::send_frame(socket_, request);
+    if (!sent.ok()) {
+      return abandon(sent.error());
+    }
+    Result<Frame> response =
+        detail::receive_frame(socket_, buffer_, options_.max_response_bytes);
+    if (!response.ok()) {
+      return abandon(response.error());
+    }
+    if (response.value().type == expected) {
+      return response;
+    }
+    if (response.value().type == MessageType::Error) {
+      PayloadReader reader(response.value().payload.data(), response.value().payload.size());
+      const Result<AckPayload> refusal = detail::read_ack(reader);
+      if (refusal.ok()) {
+        return Result<Frame>(ack_to_status(refusal.value()).error());
+      }
+    }
+    return abandon(Error(ErrorCode::ProtocolError,
+                         "expected " + std::string(to_string(expected))));
+  }
+
+  Result<Frame> abandon(const Error& error) {
+    drop();
+    connected = false;
+    return Result<Frame>(error);
+  }
 };
 
 ObservationClient::ObservationClient() : impl_(std::make_unique<Impl>()) {}
@@ -600,16 +699,9 @@ Result<SnapshotPtr> ObservationClient::query_snapshot(const FindingsOptions& opt
   PayloadWriter writer;
   writer.u8(findings_flags(options));
   request.payload = writer.data();
-  const Status sent = detail::send_frame(impl_->socket_, request);
-  if (!sent.ok()) {
-    return Result<SnapshotPtr>(sent.error());
-  }
-  Result<Frame> response = detail::receive_frame(impl_->socket_, impl_->buffer_);
+  const Result<Frame> response = impl_->query(request, MessageType::SnapshotResponse);
   if (!response.ok()) {
     return Result<SnapshotPtr>(response.error());
-  }
-  if (response.value().type != MessageType::SnapshotResponse) {
-    return fail_as<SnapshotPtr>(ErrorCode::ProtocolError, "expected SNAPSHOT_RESPONSE");
   }
   PayloadReader reader(response.value().payload.data(), response.value().payload.size());
   Result<SnapshotPtr> snapshot = detail::read_snapshot(reader);
@@ -637,17 +729,9 @@ Result<std::vector<Finding>> ObservationClient::query_findings(
   PayloadWriter writer;
   writer.u8(findings_flags(options));
   request.payload = writer.data();
-  const Status sent = detail::send_frame(impl_->socket_, request);
-  if (!sent.ok()) {
-    return Result<std::vector<Finding>>(sent.error());
-  }
-  Result<Frame> response = detail::receive_frame(impl_->socket_, impl_->buffer_);
+  const Result<Frame> response = impl_->query(request, MessageType::FindingsResponse);
   if (!response.ok()) {
     return Result<std::vector<Finding>>(response.error());
-  }
-  if (response.value().type != MessageType::FindingsResponse) {
-    return fail_as<std::vector<Finding>>(ErrorCode::ProtocolError,
-                                         "expected FINDINGS_RESPONSE");
   }
   PayloadReader reader(response.value().payload.data(), response.value().payload.size());
   std::uint32_t count = 0;
@@ -690,17 +774,9 @@ Result<AttributionResult> ObservationClient::query_attribution(
     return Result<AttributionResult>(status.error());
   }
   request.payload = writer.data();
-  const Status sent = detail::send_frame(impl_->socket_, request);
-  if (!sent.ok()) {
-    return Result<AttributionResult>(sent.error());
-  }
-  Result<Frame> response = detail::receive_frame(impl_->socket_, impl_->buffer_);
+  const Result<Frame> response = impl_->query(request, MessageType::AttributionResponse);
   if (!response.ok()) {
     return Result<AttributionResult>(response.error());
-  }
-  if (response.value().type != MessageType::AttributionResponse) {
-    return fail_as<AttributionResult>(ErrorCode::ProtocolError,
-                                      "expected ATTRIBUTION_RESPONSE");
   }
   PayloadReader reader(response.value().payload.data(), response.value().payload.size());
   Result<AttributionResult> attribution = detail::read_attribution(reader);
@@ -726,7 +802,12 @@ struct ObservatoryAdminClient::Impl : public BaseClient {
   std::mutex mutex;
 
   Result<AckPayload> send(const Frame& request) {
-    return exchange(socket_, buffer_, request);
+    Result<AckPayload> ack = exchange(socket_, buffer_, request);
+    if (!ack.ok()) {
+      drop();
+      connected = false;
+    }
+    return ack;
   }
 
   Result<AckPayload> simple(MessageType type, const PayloadWriter& writer) {
@@ -765,8 +846,8 @@ bool ObservatoryAdminClient::connected() const noexcept {
 
 namespace {
 
-template <class Fn>
-Status admin_request(ObservatoryAdminClient::Impl& impl, MessageType type, Fn&& fill) {
+template <class Impl, class Fn>
+Status admin_request(Impl& impl, MessageType type, Fn&& fill) {
   const std::lock_guard<std::mutex> lock(impl.mutex);
   PayloadWriter writer;
   const Status written = fill(writer);
@@ -861,7 +942,7 @@ Result<TopologyGeneration> ObservatoryAdminClient::bump_topology(const std::stri
   if (!accepted.ok()) {
     return Result<TopologyGeneration>(accepted.error());
   }
-  return Result<TopologyGeneration>(TopologyGeneration{ack.value().observation_epoch.value()});
+  return Result<TopologyGeneration>(TopologyGeneration{ack.value().accepted});
 }
 
 Status ObservatoryAdminClient::set_capability(const Capability& capability) {

@@ -7,5 +7,5 @@
 
 int main(int argc, char** argv) {
   cotest::set_program_path(argc > 0 ? argv[0] : "");
-  return cotest::run_all("coherence_observatory_multiprocess");
+  return cotest::run_all("coherence_observatory_multiprocess", argc, argv);
 }

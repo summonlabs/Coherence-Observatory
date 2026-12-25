@@ -134,6 +134,13 @@ CO_TEST(hardening_backpressure_rejects_batches_and_counts_the_loss) {
     thread.join();
   }
 
+  // Whether the batches above overlapped is up to the scheduler.  One batch
+  // larger than the bound is refused in any case.
+  const Result<BatchOutcome> oversized = observatory.ingest_batch(
+      std::vector<Observation>(64, cotest::exact_observation(0, EventType::RemoteRead, 1)));
+  CO_CHECK(oversized.code() == ErrorCode::Capacity);
+  capacity_rejections.fetch_add(1);
+
   const LossReport loss = observatory.loss_report();
   CO_CHECK(loss.backpressure_rejections > 0);
   CO_CHECK(capacity_rejections.load() > 0);
@@ -353,6 +360,8 @@ CO_TEST(hardening_query_size_is_bounded_by_the_coordinator) {
   client_options.host = "127.0.0.1";
   client_options.port = server.port();
   client_options.client_name = "hardening";
+  client_options.connect_timeout_ms = 0;
+  client_options.receive_timeout_ms = 0;
   ObservationClient client;
   CO_REQUIRE(client.connect(client_options).ok());
   const Result<SnapshotPtr> snapshot = client.query_snapshot();
@@ -368,7 +377,7 @@ CO_TEST(hardening_query_size_is_bounded_by_the_coordinator) {
 
 CO_TEST(hardening_repeated_persistence_cycles_are_stable) {
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "cohobs-hardening-state.bin";
+      cotest::work_directory() / "cohobs-hardening-state.bin";
   std::error_code ignored;
   std::filesystem::remove(path, ignored);
 

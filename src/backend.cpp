@@ -22,6 +22,10 @@ Collector::~Collector() = default;
 // ---- LocalPublisherHost ------------------------------------------------
 
 LocalPublisherHost::LocalPublisherHost(Observatory& observatory,
+                                       PublisherRegistration registration)
+    : LocalPublisherHost(observatory, std::move(registration), Options{}) {}
+
+LocalPublisherHost::LocalPublisherHost(Observatory& observatory,
                                        PublisherRegistration registration, Options options)
     : observatory_(&observatory),
       registration_(std::move(registration)),
@@ -61,40 +65,42 @@ EventSequence LocalPublisherHost::next_sequence() {
   return current;
 }
 
-Result<IngestionOutcome> LocalPublisherHost::publish(Observation observation) {
-  {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (options_.stamp_authority) {
-      observation.source_publisher = registration_.id;
-      observation.publisher_boot = registration_.boot;
+void LocalPublisherHost::stamp(Observation& observation) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (options_.stamp_authority) {
+    observation.source_publisher = registration_.id;
+    observation.publisher_boot = registration_.boot;
+  }
+  if (observation.coordinator_epoch.is_zero()) {
+    observation.coordinator_epoch = observatory_->coordinator_epoch();
+  }
+  if (options_.stamp_authority) {
+    if (observation.sampling_epoch.is_zero()) {
+      observation.sampling_epoch = registration_.sampling_epoch;
     }
-    if (observation.coordinator_epoch.is_zero()) {
-      observation.coordinator_epoch = observatory_->coordinator_epoch();
-    }
-    if (options_.stamp_authority) {
-      if (observation.sampling_epoch.is_zero()) {
-        observation.sampling_epoch = registration_.sampling_epoch;
-      }
-      if (observation.evidence_generation.is_zero()) {
-        observation.evidence_generation = registration_.evidence_generation;
-      }
-    }
-    if (options_.stamp_topology_generation && observation.topology_generation.is_zero()) {
-      observation.topology_generation = observatory_->topology_generation();
-    }
-    if (options_.auto_event_id && observation.event_id.is_zero()) {
-      observation.event_id = next_event_id_;
-      next_event_id_ = CoherenceEventId{next_event_id_.value() + 1};
-    }
-    if (options_.auto_sequence) {
-      if (observation.sequence.is_zero()) {
-        observation.sequence = next_sequence_;
-        next_sequence_ = next_sequence_.next();
-      } else if (observation.sequence >= next_sequence_) {
-        next_sequence_ = observation.sequence.next();
-      }
+    if (observation.evidence_generation.is_zero()) {
+      observation.evidence_generation = registration_.evidence_generation;
     }
   }
+  if (options_.stamp_topology_generation && observation.topology_generation.is_zero()) {
+    observation.topology_generation = observatory_->topology_generation();
+  }
+  if (options_.auto_event_id && observation.event_id.is_zero()) {
+    observation.event_id = next_event_id_;
+    next_event_id_ = CoherenceEventId{next_event_id_.value() + 1};
+  }
+  if (options_.auto_sequence) {
+    if (observation.sequence.is_zero()) {
+      observation.sequence = next_sequence_;
+      next_sequence_ = next_sequence_.next();
+    } else if (observation.sequence >= next_sequence_) {
+      next_sequence_ = observation.sequence.next();
+    }
+  }
+}
+
+Result<IngestionOutcome> LocalPublisherHost::publish(Observation observation) {
+  stamp(observation);
   const Result<IngestionOutcome> outcome = observatory_->ingest(std::move(observation));
   const std::lock_guard<std::mutex> lock(mutex_);
   if (outcome.ok() && outcome.value().disposition != IngestionDisposition::Rejected) {
@@ -151,7 +157,16 @@ Result<BatchOutcome> LocalPublisherHost::publish_batch(std::vector<Observation> 
   if (observations.size() > Limits::kMaxBatchEvents) {
     return fail_as<BatchOutcome>(ErrorCode::TooLarge, "batch exceeds the maximum event count");
   }
-  return observatory_->ingest_batch(std::move(observations));
+  for (Observation& observation : observations) {
+    stamp(observation);
+  }
+  Result<BatchOutcome> outcome = observatory_->ingest_batch(std::move(observations));
+  if (outcome.ok()) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    accepted_ += outcome.value().size() - outcome.value().rejected;
+    rejected_ += outcome.value().rejected;
+  }
+  return outcome;
 }
 
 Result<TopologyGeneration> LocalPublisherHost::bump_topology(std::string reason) {
@@ -250,9 +265,14 @@ Status CollectorRunner::start(IngestionSink* sink, StructureRegistrar* registrar
   impl_->context.stop_requested = &impl_->stop_requested;
   impl_->context.seed = seed;
   impl_->context.budget_per_poll = 256;
-  for (const std::shared_ptr<Collector>& collector : impl_->collectors) {
-    const Status started = collector->start(impl_->context);
+  for (std::size_t i = 0; i < impl_->collectors.size(); ++i) {
+    const Status started = impl_->collectors[i]->start(impl_->context);
     if (!started.ok()) {
+      // The ones before it are running already and nobody else would stop them.
+      while (i > 0) {
+        const Status stopped = impl_->collectors[--i]->stop();
+        (void)stopped;
+      }
       return fail(started.code(), "collector failed to start: " + started.describe());
     }
   }

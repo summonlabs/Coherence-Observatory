@@ -11,22 +11,6 @@ namespace sol::coherence {
 namespace {
 constexpr std::string_view kVersionString = "1.0.0";
 
-#if defined(_MSC_VER)
-constexpr std::string_view kCompilerTag = "msvc";
-#elif defined(__clang__)
-constexpr std::string_view kCompilerTag = "clang";
-#elif defined(__GNUC__)
-constexpr std::string_view kCompilerTag = "gcc";
-#else
-constexpr std::string_view kCompilerTag = "unknown";
-#endif
-
-#if defined(NDEBUG)
-constexpr std::string_view kConfigTag = "release";
-#else
-constexpr std::string_view kConfigTag = "debug";
-#endif
-
 constexpr std::string_view kBuildIdentity =
 #if defined(_MSC_VER)
     "1.0.0+msvc+"

@@ -21,8 +21,10 @@ namespace sol::coherence::detail {
 Status send_frame(const Socket& socket, const Frame& frame);
 
 /// Reads one complete frame into \p buffer, which retains any partial bytes
-/// already received.  Returns Truncated when the peer closed mid-frame.
-Result<Frame> receive_frame(const Socket& socket, std::vector<std::uint8_t>& buffer);
+/// already received.  Returns Truncated when the peer closed mid-frame.  A
+/// payload above \p max_payload is refused before it is received.
+Result<Frame> receive_frame(const Socket& socket, std::vector<std::uint8_t>& buffer,
+                            std::size_t max_payload = Limits::kMaxFramePayload);
 
 }  // namespace sol::coherence::detail
 

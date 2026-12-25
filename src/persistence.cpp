@@ -41,6 +41,7 @@
 #include <string>
 #include <vector>
 
+#include "coherence/checked.hpp"
 #include "coherence/protocol.hpp"
 #include "detail/platform.hpp"
 #include "text_util.hpp"
@@ -94,10 +95,6 @@ std::uint64_t get_u64(const std::uint8_t* in) noexcept {
     value |= static_cast<std::uint64_t>(in[i]) << (8 * i);
   }
   return value;
-}
-
-Status write_text(PayloadWriter& writer, const std::string& value, std::size_t max_length) {
-  return writer.text(value, max_length);
 }
 
 Status read_text(PayloadReader& reader, std::string* value, std::size_t max_length) {
@@ -679,7 +676,9 @@ Status stage_watermarks(PayloadReader& reader, StagedState& staged) {
   std::uint64_t count = 0;
   Status status = read_u64(reader, &count);
   if (!status.ok()) return status;
-  if (count > Limits::kMaxPublisherWatermarks) {
+  // Fenced boots and the boots of live publishers are bounded separately and
+  // saved together.
+  if (count > Limits::kMaxPublisherWatermarks + Limits::kMaxPublisherCount) {
     return fail(ErrorCode::CorruptState, "publisher watermark count exceeds the bound");
   }
   for (std::uint64_t i = 0; i < count; ++i) {
@@ -741,7 +740,7 @@ Status stage_capabilities(PayloadReader& reader, StagedState& staged) {
   std::uint64_t count = 0;
   Status status = read_u64(reader, &count);
   if (!status.ok()) return status;
-  if (count > 256) {
+  if (count > Limits::kMaxCapabilityCount) {
     return fail(ErrorCode::CorruptState, "capability count exceeds the bound");
   }
   for (std::uint64_t i = 0; i < count; ++i) {
@@ -948,11 +947,8 @@ Status parse_state(const std::vector<std::uint8_t>& data, const PersistenceOptio
     return fail(ErrorCode::IntegrityFailure, "state payload checksum mismatch");
   }
 
-  staged->source_coordinator_epoch = CoordinatorEpoch{declared_coordinator};
-  staged->source_observation_epoch = ObservationEpoch{declared_observation};
 
   std::size_t offset = 0;
-  std::uint64_t stated_records = 0;
   while (offset < payload_length) {
     if (payload_length - offset < Limits::kStateSectionHeaderSize) {
       return fail(ErrorCode::Truncated, "state section header is truncated");
@@ -1030,13 +1026,25 @@ Status parse_state(const std::vector<std::uint8_t>& data, const PersistenceOptio
       return status;
     }
     offset += Limits::kStateSectionHeaderSize + static_cast<std::size_t>(section_length);
-    stated_records += 1;
   }
   if (offset != payload_length) {
     return fail(ErrorCode::CorruptState, "state payload is not exactly consumed");
   }
   if (!staged->has_meta) {
     return fail(ErrorCode::CorruptState, "state file has no meta section");
+  }
+  if (staged->source_coordinator_epoch != CoordinatorEpoch{declared_coordinator} ||
+      staged->source_observation_epoch != ObservationEpoch{declared_observation}) {
+    return fail(ErrorCode::CorruptState, "state header epochs do not match the meta section");
+  }
+  // Recovery advances both epochs, so each needs a successor.
+  if (staged->source_coordinator_epoch.is_zero() ||
+      staged->source_coordinator_epoch.next().is_zero() ||
+      staged->source_observation_epoch.next().is_zero()) {
+    return fail(ErrorCode::CorruptState, "state epoch out of range");
+  }
+  if (staged->topology_generation.is_zero()) {
+    return fail(ErrorCode::CorruptState, "topology generation must be non-zero");
   }
   if (declared_records != staged->record_count) {
     return fail(ErrorCode::CorruptState, "state record count does not match its payload",
@@ -1085,8 +1093,9 @@ Status parse_state(const std::vector<std::uint8_t>& data, const PersistenceOptio
 
 std::string_view state_magic() noexcept { return std::string_view(kStateMagic, 8); }
 
-Result<PersistenceReport> save_state(const State& state, const std::filesystem::path& path,
-                                     const PersistenceOptions& options) {
+Result<std::vector<std::uint8_t>> encode_state(const State& state,
+                                               const PersistenceOptions& options,
+                                               PersistenceReport* report_out) {
   std::vector<std::uint8_t> payload;
   PersistenceReport report;
   report.source_coordinator_epoch = state.coordinator_epoch;
@@ -1104,7 +1113,9 @@ Result<PersistenceReport> save_state(const State& state, const std::filesystem::
     writer.text(state.options.display_name, Limits::kMaxRegionAnnotationLength);
     writer.u64(state.topology_generation.value());
     writer.u64(state.evidence_generation.value());
-    writer.u64(static_cast<std::uint64_t>(state.options.time_bucket_ns));
+    writer.u64(static_cast<std::uint64_t>(
+        std::clamp<std::int64_t>(state.options.time_bucket_ns, 0,
+                                 static_cast<std::int64_t>(Limits::kMaxTimestampNs))));
     writer.u64(state.coordinator_epoch.value());
     writer.u64(state.observation_epoch.value());
     append_section(SectionType::Meta, writer.data());
@@ -1257,10 +1268,9 @@ Result<PersistenceReport> save_state(const State& state, const std::filesystem::
     // restart can refuse a replay of anything already accepted.
     std::map<std::string, PublisherWatermark> watermarks = state.watermarks;
     for (const auto& entry : state.publishers) {
+      // The live record always wins: a boot that resumed after a restart still
+      // has the entry it was restored from, which lacks what it published since.
       const std::string key = boot_key(entry.second.view.id, entry.second.view.boot);
-      if (watermarks.find(key) != watermarks.end()) {
-        continue;
-      }
       PublisherWatermark watermark;
       watermark.publisher = entry.second.view.id;
       watermark.boot = entry.second.view.boot;
@@ -1327,7 +1337,8 @@ Result<PersistenceReport> save_state(const State& state, const std::filesystem::
       PayloadWriter writer;
       std::size_t written = 0;
       for (const auto& entry : state.historical_aggregates.buckets()) {
-        if (written >= options.max_history_records) {
+        if (written >= options.max_history_records ||
+            written >= Limits::kMaxHistoryAggregates) {
           break;
         }
         writer.u8(static_cast<std::uint8_t>(entry.first.dimension));
@@ -1394,30 +1405,13 @@ Result<PersistenceReport> save_state(const State& state, const std::filesystem::
   put_u32(trailer + 8, crc32(payload.data(), payload.size()));
   put_u32(trailer + 12, 0);
 
-  const Status written = options.atomic_replace
-                             ? write_file_atomic(path, output.data(), output.size())
-                             : Status();
-  if (!options.atomic_replace) {
-    std::FILE* file = nullptr;
-#if defined(_WIN32)
-    if (fopen_s(&file, path.string().c_str(), "wb") != 0) {
-      file = nullptr;
-    }
-#else
-    file = std::fopen(path.string().c_str(), "wb");
-#endif
-    if (file == nullptr) {
-      return fail_as<PersistenceReport>(ErrorCode::IoError, "cannot open state file",
-                                        path.string());
-    }
-    const std::size_t put = std::fwrite(output.data(), 1, output.size(), file);
-    std::fclose(file);
-    if (put != output.size()) {
-      return fail_as<PersistenceReport>(ErrorCode::IoError, "short write to state file",
-                                        path.string());
-    }
-  } else if (!written.ok()) {
-    return Result<PersistenceReport>(written.error());
+  // A file that recovery would refuse must never replace one it accepts.
+  StagedState staged;
+  const Status readable = parse_state(output, options, &staged);
+  if (!readable.ok()) {
+    return fail_as<std::vector<std::uint8_t>>(
+        readable.code(), "state cannot be saved because it could not be loaded again",
+        readable.describe());
   }
 
   report.bytes_written = output.size();
@@ -1425,24 +1419,34 @@ Result<PersistenceReport> save_state(const State& state, const std::filesystem::
   report.history_aggregates = history_aggregates;
   report.atomic_replacement = options.atomic_replace;
   report.next_coordinator_epoch = state.coordinator_epoch;
-  return Result<PersistenceReport>(std::move(report));
+  *report_out = std::move(report);
+  return Result<std::vector<std::uint8_t>>(std::move(output));
 }
 
-Result<PersistenceReport> load_state(State& state, const std::filesystem::path& path,
-                                     const PersistenceOptions& options) {
-  const Result<std::vector<std::uint8_t>> data = read_file_bounded(path, options.max_bytes);
-  if (!data.ok()) {
-    return Result<PersistenceReport>(data.error());
-  }
+Status write_state(const std::filesystem::path& path, const std::vector<std::uint8_t>& image,
+                   const PersistenceOptions& options) {
+  return options.atomic_replace ? write_file_atomic(path, image.data(), image.size())
+                                : write_file(path, image.data(), image.size());
+}
+
+Result<std::vector<std::uint8_t>> read_state(const std::filesystem::path& path,
+                                             const PersistenceOptions& options) {
+  // The bound applies to the payload; its fixed envelope comes on top.
+  constexpr std::uint64_t kEnvelope = Limits::kStateHeaderSize + Limits::kStateTrailerSize;
+  return read_file_bounded(path, checked_add(options.max_bytes, kEnvelope).value);
+}
+
+Result<PersistenceReport> apply_state(State& state, const std::vector<std::uint8_t>& image,
+                                      const PersistenceOptions& options) {
   StagedState staged;
-  const Status parsed = parse_state(data.value(), options, &staged);
+  const Status parsed = parse_state(image, options, &staged);
   if (!parsed.ok()) {
     return Result<PersistenceReport>(parsed.error());
   }
 
   // The whole file has been accepted: apply recovery.
   PersistenceReport report;
-  report.bytes_read = data.value().size();
+  report.bytes_read = image.size();
   report.regions = staged.regions.size();
   report.processors = staged.processors.size();
   report.accelerators = staged.accelerators.size();
@@ -1454,9 +1458,12 @@ Result<PersistenceReport> load_state(State& state, const std::filesystem::path& 
   report.history_aggregates = staged.historical_aggregates.size();
   report.source_coordinator_epoch = staged.source_coordinator_epoch;
 
-  state.coordinator_epoch = staged.source_coordinator_epoch.next();
+  // Both epochs advance past the file and past whatever this runtime has
+  // already handed out, so no epoch is ever used twice.
+  state.coordinator_epoch =
+      std::max(state.coordinator_epoch, staged.source_coordinator_epoch).next();
   state.observation_epoch =
-      ObservationEpoch{staged.source_observation_epoch.value() + 1};
+      std::max(state.observation_epoch, staged.source_observation_epoch).next();
   report.next_coordinator_epoch = state.coordinator_epoch;
 
   if (!staged.observer_id.empty()) {
@@ -1498,13 +1505,17 @@ Result<PersistenceReport> load_state(State& state, const std::filesystem::path& 
   // preserved so that prior-run traffic cannot be replayed: a boot that
   // re-registers after a restart resumes from its watermark, and any frame at
   // or below it is rejected as a stale replay.
+  // Only the restart itself is forgiven: a boot that was fenced for any other
+  // reason stays fenced.
   for (auto& entry : staged.watermarks) {
-    entry.second.fenced = false;
-    entry.second.fence_reason = FenceReason::CoordinatorRestart;
+    if (!entry.second.fenced || entry.second.fence_reason == FenceReason::CoordinatorRestart) {
+      entry.second.fenced = false;
+      entry.second.fence_reason = FenceReason::CoordinatorRestart;
+    }
   }
-  state.watermarks = std::move(staged.watermarks);
-  while (state.watermarks.size() > Limits::kMaxPublisherWatermarks) {
-    state.watermarks.erase(state.watermarks.begin());
+  state.watermarks.clear();
+  for (auto& entry : staged.watermarks) {
+    store_watermark(state, std::move(entry.second));
   }
 
   for (auto& entry : staged.capabilities) {

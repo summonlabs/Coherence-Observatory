@@ -125,6 +125,8 @@ std::string aggregate_value_text(const Observation& observation, AggregateDimens
                                                   : kUnknownBucket);
       return value;
     }
+    case AggregateDimension::kCount:
+      break;
   }
   return std::string(kUnknownBucket);
 }
@@ -173,7 +175,7 @@ bool AggregateStore::accumulate(const AggregateKey& key,
   AggregateValue& bucket = it->second;
 
   bool overflowed_here = false;
-  auto add = [&bucket, &overflowed_here](std::uint64_t& target, std::uint64_t amount) {
+  auto add = [&overflowed_here](std::uint64_t& target, std::uint64_t amount) {
     const AddResult result = checked_add(target, amount);
     target = result.value;
     if (result.overflowed) {
@@ -296,6 +298,16 @@ std::uint64_t AggregateStore::bytes_in(AggregateDimension dimension) const noexc
     }
   }
   return total;
+}
+
+std::uint64_t AggregateStore::erase(const AggregateKey& key) {
+  const auto it = buckets_.find(key);
+  if (it == buckets_.end()) {
+    return 0;
+  }
+  const std::uint64_t observations = it->second.observations;
+  buckets_.erase(it);
+  return observations;
 }
 
 void AggregateStore::restore(std::map<AggregateKey, AggregateValue> buckets) {

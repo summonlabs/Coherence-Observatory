@@ -8,8 +8,11 @@
 #ifndef COHERENCE_TESTS_TEST_FRAMEWORK_HPP
 #define COHERENCE_TESTS_TEST_FRAMEWORK_HPP
 
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace cotest {
@@ -52,13 +55,40 @@ inline void record_failure(const char* file, int line, const std::string& messag
   std::printf("  FAIL %s\n", failures().back().c_str());
 }
 
-inline int run_all(const char* suite) {
+/// Folder for the files of this suite.  It lies beside the program, so builds
+/// that are tested at the same time never share a file.
+inline std::filesystem::path& work_directory() {
+  static std::filesystem::path directory;
+  return directory;
+}
+
+/// Runs every registered test, or only the ones named on the command line.
+inline int run_all(const char* suite, int argc, char** argv) {
+  std::error_code ignored;
+  work_directory() = std::filesystem::absolute(argv[0], ignored).parent_path() / "test-work" / suite;
+  std::filesystem::create_directories(work_directory(), ignored);
+  if (argc > 1) {
+    std::vector<TestCase> selected;
+    for (int i = 1; i < argc; ++i) {
+      for (const TestCase& test : registry()) {
+        if (std::string(test.name) == argv[i]) {
+          selected.push_back(test);
+        }
+      }
+    }
+    if (selected.size() != static_cast<std::size_t>(argc - 1)) {
+      std::printf("unknown test name\n");
+      return 2;
+    }
+    registry() = selected;
+  }
   std::printf("=== %s: %llu tests ===\n", suite,
               static_cast<unsigned long long>(registry().size()));
   std::size_t passed = 0;
   for (const TestCase& test : registry()) {
     const std::size_t before = failures().size();
     std::printf("[ RUN  ] %s\n", test.name);
+    std::fflush(stdout);
     test.body();
     if (failures().size() == before) {
       ++passed;

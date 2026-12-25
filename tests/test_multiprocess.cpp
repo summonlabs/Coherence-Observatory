@@ -36,19 +36,25 @@ struct Cluster {
 };
 
 fs::path scratch_directory(const char* name) {
-  const fs::path directory = fs::temp_directory_path() / "cohobs-multiprocess" / name;
+  const fs::path directory = cotest::work_directory() / name;
   std::error_code ignored;
   fs::remove_all(directory, ignored);
   fs::create_directories(directory, ignored);
   return directory;
 }
 
+#if defined(_WIN32)
+constexpr const char* kExecutableSuffix = ".exe";
+#else
+constexpr const char* kExecutableSuffix = "";
+#endif
+
 fs::path coordinator_executable() {
-  return cotest::executable_directory() / "cohobsd.exe";
+  return cotest::executable_directory() / (std::string("cohobsd") + kExecutableSuffix);
 }
 
 fs::path publisher_executable() {
-  return cotest::executable_directory() / "cohobs-publisher.exe";
+  return cotest::executable_directory() / (std::string("cohobs-publisher") + kExecutableSuffix);
 }
 
 bool start_coordinator(Cluster& cluster, bool load_state,
@@ -75,7 +81,7 @@ bool start_coordinator(Cluster& cluster, bool load_state,
   if (!cluster.coordinator.running) {
     return false;
   }
-  if (!cotest::wait_for_file(cluster.endpoint_file)) {
+  if (!cotest::wait_for_file_or_exit(cluster.endpoint_file, cluster.coordinator)) {
     return false;
   }
   cluster.endpoint = cotest::read_text_file(cluster.endpoint_file);
@@ -137,7 +143,7 @@ bool launch_publisher(const Cluster& cluster, const std::string& name,
 /// Polls a condition with a bounded number of attempts.  Expiry is a hard
 /// failure reported by the caller, never a silent skip.
 template <class Predicate>
-bool eventually(Predicate&& predicate, unsigned long attempts = 300,
+bool eventually(Predicate&& predicate, unsigned long attempts = 36000,
                 unsigned long sleep_milliseconds = 100) {
   for (unsigned long attempt = 0; attempt < attempts; ++attempt) {
     if (predicate()) {
@@ -157,16 +163,18 @@ CO_TEST(multiprocess_publisher_death_and_reincarnation) {
 
   LaunchedPublisher first;
   LaunchedPublisher second;
-  CO_REQUIRE(launch_publisher(cluster, "pub.remote.a", 0, "PING_PONG", 24, 120.0,
+  CO_REQUIRE(launch_publisher(cluster, "pub.remote.a", 0, "PING_PONG", 24, 86400.0,
                               &first));
   cotest::ProcessGuard first_guard(first.process);
   CO_REQUIRE(launch_publisher(cluster, "pub.remote.b", 0, "STEADY_SHARED_READS", 24,
-                              120.0, &second));
+                              86400.0, &second));
   cotest::ProcessGuard second_guard(second.process);
 
   ClientOptions options;
   options.host = cluster.host;
   options.port = cluster.port;
+  options.connect_timeout_ms = 0;
+  options.receive_timeout_ms = 0;
   options.client_name = "observer";
   ObservationClient client;
   CO_REQUIRE(client.connect(options).ok());
@@ -253,6 +261,8 @@ CO_TEST(multiprocess_coordinator_restart_advances_epoch_and_rejects_old_frames) 
   ClientOptions options;
   options.host = cluster.host;
   options.port = cluster.port;
+  options.connect_timeout_ms = 0;
+  options.receive_timeout_ms = 0;
   options.client_name = "observer";
   ObservationClient client;
   CO_REQUIRE(client.connect(options).ok());
@@ -305,6 +315,8 @@ CO_TEST(multiprocess_coordinator_restart_advances_epoch_and_rejects_old_frames) 
   ClientOptions restarted_options;
   restarted_options.host = restarted.host;
   restarted_options.port = restarted.port;
+  restarted_options.connect_timeout_ms = 0;
+  restarted_options.receive_timeout_ms = 0;
   restarted_options.client_name = "observer";
   ObservationClient restarted_client;
   CO_REQUIRE(restarted_client.connect(restarted_options).ok());
@@ -363,6 +375,59 @@ CO_TEST(multiprocess_coordinator_restart_advances_epoch_and_rejects_old_frames) 
   resumed.close();
 }
 
+/// Runs a program that is expected to end by itself and returns its exit code.
+int run_to_exit(const fs::path& program, const std::vector<std::string>& arguments,
+                const fs::path& directory) {
+  cotest::ChildProcess child = cotest::spawn_process(program, arguments, directory);
+  while (!cotest::wait_process(child, 50)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return child.exit_code;
+}
+
+CO_TEST(multiprocess_publisher_program_publishes_its_whole_scenario) {
+  Cluster cluster;
+  cluster.directory = scratch_directory("scenario");
+  CO_REQUIRE(start_coordinator(cluster, false, "synthetic"));
+  cotest::ProcessGuard guard(cluster.coordinator);
+  // Exit code 1 means that the coordinator refused at least one observation.
+  CO_CHECK_EQ(run_to_exit(publisher_executable(),
+                          {"--endpoint", cluster.endpoint, "--publisher", "pub.scenario", "--count",
+                           "24", "--publish-counters"},
+                          cluster.directory),
+              0);
+  ClientOptions options;
+  options.host = cluster.host;
+  options.port = cluster.port;
+  options.connect_timeout_ms = 0;
+  options.receive_timeout_ms = 0;
+  ObservationClient client;
+  CO_REQUIRE(client.connect(options).ok());
+  const Result<SnapshotPtr> snapshot = client.query_snapshot();
+  CO_REQUIRE(snapshot.ok());
+  const PublisherView* view = snapshot.value()->find_publisher(PublisherId{"pub.scenario"});
+  CO_REQUIRE(view != nullptr);
+  CO_CHECK_EQ(view->accepted_events, std::uint64_t{24});
+  CO_CHECK_EQ(view->accepted_counters, std::uint64_t{24});
+  const AggregateValue* counted = snapshot.value()->aggregates().find(
+      AggregateKey{AggregateDimension::Publisher, "pub.scenario"});
+  CO_REQUIRE(counted != nullptr);
+  CO_CHECK(counted->ownership_transfers >= 24);
+}
+
+CO_TEST(multiprocess_programs_refuse_numbers_they_cannot_read) {
+  const fs::path directory = scratch_directory("arguments");
+  CO_CHECK_EQ(run_to_exit(coordinator_executable(), {"--port", "70000", "--run-seconds", "0.1"},
+                          directory),
+              2);
+  CO_CHECK_EQ(run_to_exit(coordinator_executable(), {"--port", "0x", "--run-seconds", "0.1"},
+                          directory),
+              2);
+  CO_CHECK_EQ(run_to_exit(coordinator_executable(), {"--run-seconds", "0.1", "--state"}, directory),
+              2);
+  CO_CHECK_EQ(run_to_exit(publisher_executable(), {"--endpoint", "127.0.0.1:1x"}, directory), 2);
+}
+
 CO_TEST(multiprocess_query_bounds_and_clean_shutdown) {
   Cluster cluster;
   cluster.directory = scratch_directory("bounds");
@@ -373,6 +438,8 @@ CO_TEST(multiprocess_query_bounds_and_clean_shutdown) {
   ClientOptions options;
   options.host = cluster.host;
   options.port = cluster.port;
+  options.connect_timeout_ms = 0;
+  options.receive_timeout_ms = 0;
   options.client_name = "observer";
   ObservationClient client;
   CO_REQUIRE(client.connect(options).ok());

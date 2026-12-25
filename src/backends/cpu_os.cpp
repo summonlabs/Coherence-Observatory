@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -45,13 +46,6 @@ constexpr std::string_view kCapabilityPlacement = "os.page_numa_placement";
 constexpr std::string_view kCapabilityRemoteNuma = "cpu.remote_numa_observability";
 constexpr std::string_view kCapabilityCacheLine = "coherence.cache_line_ownership";
 constexpr std::string_view kCapabilityInvalidations = "coherence.invalidation_counters";
-
-std::string window_text(const char* value) {
-  if (value == nullptr) {
-    return std::string();
-  }
-  return std::string(value);
-}
 
 #if defined(_WIN32)
 
@@ -118,12 +112,16 @@ Result<HostTopology> discover_host_topology() {
                                  "GetLogicalProcessorInformationEx failed");
   }
 
+  // A cache is shared when its processor mask touches more than one core.
+  std::vector<GROUP_AFFINITY> core_masks;
+  std::vector<GROUP_AFFINITY> cache_masks;
   DWORD offset = 0;
   while (offset < length) {
     const auto* entry =
         reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
     if (entry->Relationship == RelationProcessorCore) {
       ++topology.physical_core_count;
+      core_masks.push_back(entry->Processor.GroupMask[0]);
     } else if (entry->Relationship == RelationNumaNode) {
       HostNumaNode node;
       node.index = entry->NumaNode.NodeNumber;
@@ -133,10 +131,19 @@ Result<HostTopology> discover_host_topology() {
       cache.level = entry->Cache.Level;
       cache.line_size_bytes = entry->Cache.LineSize;
       cache.size_bytes = entry->Cache.CacheSize;
-      cache.shared = entry->Cache.Type != CacheUnified || entry->Cache.GroupCount > 1;
+      cache.logical_processor_count =
+          static_cast<std::uint32_t>(std::popcount(entry->Cache.GroupMask.Mask));
       topology.caches.push_back(cache);
+      cache_masks.push_back(entry->Cache.GroupMask);
     }
     offset += entry->Size;
+  }
+  for (std::size_t i = 0; i < topology.caches.size(); ++i) {
+    const auto cores = std::count_if(
+        core_masks.begin(), core_masks.end(), [&cache_masks, i](const GROUP_AFFINITY& core) {
+          return core.Group == cache_masks[i].Group && (core.Mask & cache_masks[i].Mask) != 0;
+        });
+    topology.caches[i].shared = cores > 1;
   }
 
   {
@@ -185,6 +192,7 @@ Result<HostTopology> discover_host_topology() {
     topology.numa_nodes.push_back(std::move(node));
   }
 #else
+  topology.processor_name = processor_brand();
   topology.architecture = "unknown";
   topology.total_physical_memory_bytes = host_memory_bytes();
   const long processors = ::sysconf(_SC_NPROCESSORS_ONLN);

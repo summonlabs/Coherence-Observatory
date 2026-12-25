@@ -4,4 +4,6 @@
 
 #include "test_framework.hpp"
 
-int main() { return cotest::run_all("coherence_observatory_tests"); }
+int main(int argc, char** argv) {
+  return cotest::run_all("coherence_observatory_tests", argc, argv);
+}

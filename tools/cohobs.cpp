@@ -65,13 +65,6 @@ FindingsOptions everything() {
   return options;
 }
 
-std::string dimension_value(const Snapshot& snapshot, AggregateDimension dimension,
-                            const std::string& value) {
-  const sol::coherence::AggregateValue* bucket =
-      snapshot.aggregates().find(AggregateKey{dimension, value});
-  return bucket == nullptr ? std::string("0") : std::to_string(bucket->observations);
-}
-
 int command_summary(const Snapshot& snapshot) {
   std::cout << "coordinator_epoch      " << snapshot.coordinator_epoch().value() << "\n";
   std::cout << "observation_epoch      " << snapshot.observation_epoch().value() << "\n";

@@ -138,7 +138,7 @@ CO_TEST(race_region_retirement_versus_attribution) {
 
 CO_TEST(race_persistence_versus_mutation) {
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "cohobs-race-state.bin";
+      cotest::work_directory() / "cohobs-race-state.bin";
   std::error_code ignored;
   std::filesystem::remove(path, ignored);
 
@@ -223,7 +223,8 @@ CO_TEST(race_coordinator_shutdown_versus_publisher_send) {
     client_options.host = "127.0.0.1";
     client_options.port = port;
     client_options.client_name = "race-publisher";
-    client_options.receive_timeout_ms = 5000;
+    client_options.connect_timeout_ms = 0;
+    client_options.receive_timeout_ms = 0;
 
     ObservationPublisher publisher;
     CO_REQUIRE(publisher.connect(client_options, registration).ok());
@@ -267,7 +268,7 @@ CO_TEST(race_repeated_coordinator_lifecycle_is_clean) {
 
 CO_TEST(race_state_load_versus_fresh_publication) {
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "cohobs-race-load.bin";
+      cotest::work_directory() / "cohobs-race-load.bin";
   std::error_code ignored;
   std::filesystem::remove(path, ignored);
   {

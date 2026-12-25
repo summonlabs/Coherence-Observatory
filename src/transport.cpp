@@ -13,7 +13,8 @@ Status send_frame(const Socket& socket, const Frame& frame) {
   return socket_send_all(socket, encoded.data(), encoded.size());
 }
 
-Result<Frame> receive_frame(const Socket& socket, std::vector<std::uint8_t>& buffer) {
+Result<Frame> receive_frame(const Socket& socket, std::vector<std::uint8_t>& buffer,
+                            std::size_t max_payload) {
   std::array<std::uint8_t, 16384> chunk{};
   while (true) {
     if (buffer.size() >= Limits::kFrameHeaderSize) {
@@ -22,6 +23,9 @@ Result<Frame> receive_frame(const Socket& socket, std::vector<std::uint8_t>& buf
           FrameHeader::decode(buffer.data(), buffer.size(), &header);
       if (!decoded.ok()) {
         return Result<Frame>(decoded.error());
+      }
+      if (header.payload_length > max_payload) {
+        return fail_as<Frame>(ErrorCode::TooLarge, "response exceeds the accepted size");
       }
       const std::size_t total =
           Limits::kFrameHeaderSize + header.payload_length + Limits::kFrameTrailerSize;

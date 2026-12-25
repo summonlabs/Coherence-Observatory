@@ -14,9 +14,10 @@ Locality TopologyRecord::locality_between(const ResourceRef& from, const Resourc
     // A resource is local to itself only when identity and generation agree.
     return from.generation == to.generation ? Locality::LocalProcessor : Locality::Unknown;
   }
+  // A link describes one generation of each end.  It says nothing about a
+  // replacement that merely carries the same identity.
   for (const TopologyLink& link : links) {
-    if (link.from.kind == from.kind && link.from.id == from.id &&
-        link.to.kind == to.kind && link.to.id == to.id) {
+    if (link.from == from && link.to == to) {
       return link.locality;
     }
   }

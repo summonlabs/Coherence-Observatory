@@ -300,7 +300,9 @@ produced under, or derived from a registered topology link at that same
 generation. A conflict between declared and topology-derived locality is
 reported as ambiguity with both candidates listed, never silently resolved.
 
-Topology is bound to a generation. Every topology mutation advances it.
+Topology is bound to a generation. Adding a link leaves it unchanged; changing the
+locality of a registered link, and every explicit topology change, advances it.
+A link describes one generation of each of its ends.
 Evidence bound to a superseded topology generation is reported as
 `STALE_EVIDENCE`; the runtime never silently re-binds old evidence to a new
 topology.
@@ -498,7 +500,10 @@ Recovery is conservative:
 * the observation epoch advances;
 * structure is restored and marked as loaded;
 * publishers are **not** current and must re-register and republish;
-* prior-run activity is restored as history and never enters current aggregates;
+* a boot that was fenced stays fenced, unless the shutdown of the coordinator
+  itself ended its connection;
+* prior-run activity never enters current aggregates, and history held by the
+  state file is restored as history;
 * replay watermarks are preserved, so re-sending an already-accepted sequence is
   refused rather than accepted as "late";
 * current aggregates, the observation journal, per-region samples, counters and
@@ -817,14 +822,16 @@ entries), which dominates a full analyzer sweep at the largest scale.
 
 ## Lock order
 
-One state mutex per `Observatory` guards every field of the runtime state. The
+One state mutex per `Observatory` guards every field of the runtime state. A
+second mutex orders the writers of the state file; it is taken before the state
+mutex and guards no field. The
 coordinator's session mutex guards only the session map; it is never held while
 the observatory is touched, while a socket is written, or while a frame is
 dispatched. The I/O thread is the only thread that creates or destroys sessions.
 
 No lock is ever held across socket I/O, filesystem I/O, callbacks, vendor APIs,
-long-running analysis, thread joins or process waits, and no two locks are ever
-nested. Persistence copies the durable subset under the lock and writes the file
+long-running analysis, thread joins or process waits, except that savers wait for
+each other. Persistence copies the durable subset under the lock and writes the file
 after releasing it. There is no thread-per-connection and no thread-per-event.
 
 ## No telemetry

@@ -42,15 +42,6 @@ std::string quote_json(const std::string& text) {
   return out;
 }
 
-char decimal_of(std::uint64_t value, int position) {
-  static const char digits[] = "0123456789";
-  std::uint64_t divisor = 1;
-  for (int i = 0; i < position; ++i) {
-    divisor *= 10;
-  }
-  return digits[(value / divisor) % 10];
-}
-
 }  // namespace
 
 sol::coherence::Status split_endpoint(const std::string& endpoint, std::string* host,

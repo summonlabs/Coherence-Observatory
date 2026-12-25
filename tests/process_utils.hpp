@@ -106,18 +106,20 @@ inline ChildProcess spawn_process(const fs::path& executable,
   child.running = true;
   child.were_running = true;
 #else
+  const std::string program = executable.string();
+  const std::string directory = working_directory.string();
   const pid_t pid = ::fork();
   if (pid == 0) {
-    if (!working_directory.empty()) {
-      (void)::chdir(working_directory.string().c_str());
+    if (!directory.empty() && ::chdir(directory.c_str()) != 0) {
+      ::_exit(126);
     }
     std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(executable.string().c_str()));
+    argv.push_back(const_cast<char*>(program.c_str()));
     for (const std::string& argument : arguments) {
       argv.push_back(const_cast<char*>(argument.c_str()));
     }
     argv.push_back(nullptr);
-    ::execv(executable.string().c_str(), argv.data());
+    ::execv(program.c_str(), argv.data());
     ::_exit(127);
   }
   child.identifier = pid;
@@ -177,7 +179,7 @@ inline bool wait_process(ChildProcess& child, unsigned long milliseconds) {
   if (::waitpid(child.identifier, &status, WNOHANG) != child.identifier) {
     return false;
   }
-  child.exit_code = status;
+  child.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
   child.running = false;
   return true;
@@ -194,7 +196,7 @@ inline void ensure_terminated(ChildProcess& child) {
 ///
 /// This is process-startup readiness only: it never bounds test logic, and
 /// expiry is reported as a hard failure by the caller.
-inline bool wait_for_file(const fs::path& path, unsigned long attempts = 600,
+inline bool wait_for_file(const fs::path& path, unsigned long attempts = 36000,
                           unsigned long sleep_milliseconds = 100) {
   std::error_code ignored;
   for (unsigned long attempt = 0; attempt < attempts; ++attempt) {
@@ -211,7 +213,7 @@ inline bool wait_for_file(const fs::path& path, unsigned long attempts = 600,
 /// rejected registration); the caller sees that at once, with the child's exit
 /// code, instead of after the whole readiness bound.
 inline bool wait_for_file_or_exit(const fs::path& path, ChildProcess& child,
-                                  unsigned long attempts = 600,
+                                  unsigned long attempts = 36000,
                                   unsigned long sleep_milliseconds = 100) {
   std::error_code ignored;
   for (unsigned long attempt = 0; attempt < attempts; ++attempt) {

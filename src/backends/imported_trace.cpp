@@ -18,8 +18,8 @@
 //           <PROVENANCE> <timestamp-ns> <source|-> [region|-]
 //
 // A field of "-" means "absent".  Imported evidence keeps
-// Provenance::ImportedTrace unless the line names a different provenance, so it
-// can never be reported as real hardware evidence.
+// Provenance::ImportedTrace when the line names a real provenance: a file cannot
+// vouch for hardware, so it can never be reported as real hardware evidence.
 
 #include "coherence/backends/imported_trace.hpp"
 
@@ -64,23 +64,6 @@ bool parse_u64(const std::string& text, std::uint64_t* value) {
   return true;
 }
 
-bool parse_i64(const std::string& text, std::int64_t* value) {
-  if (!text.empty() && text[0] == '-') {
-    std::uint64_t magnitude = 0;
-    if (!parse_u64(text.substr(1), &magnitude)) {
-      return false;
-    }
-    *value = -static_cast<std::int64_t>(magnitude);
-    return true;
-  }
-  std::uint64_t magnitude = 0;
-  if (!parse_u64(text, &magnitude)) {
-    return false;
-  }
-  *value = static_cast<std::int64_t>(magnitude);
-  return true;
-}
-
 /// Parses "<KIND>:<id>" or "-".
 bool parse_resource(const std::string& text, std::optional<ResourceRef>* ref) {
   if (text == "-") {
@@ -106,6 +89,12 @@ bool parse_resource(const std::string& text, std::optional<ResourceRef>* ref) {
   value.generation = 1;
   *ref = value;
   return true;
+}
+
+/// A trace cannot vouch for hardware: a real provenance named in it is what the
+/// producer claims, not what this runtime observed.
+Provenance imported_provenance(Provenance named) noexcept {
+  return is_real_provenance(named) ? Provenance::ImportedTrace : named;
 }
 
 Status add_trailing_metadata(const std::vector<std::string>& tokens, std::size_t start,
@@ -343,7 +332,7 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
           observation.lines = lines;
           observation.precision = precision.value();
           observation.granularity = granularity.value();
-          observation.provenance = provenance.value();
+          observation.provenance = imported_provenance(provenance.value());
           observation.timestamp_ns = static_cast<Nanos>(timestamp);
           if (tokens[2] != "-") {
             const Result<MemoryRegionId> region = MemoryRegionId::parse(tokens[2]);
@@ -388,7 +377,7 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
     } else if (tokens[0] == "counter") {
       // counter <id> <TYPE> <KIND> <SCOPE> <width> <generation> <raw> <bytes-per-unit>
       //         <PROVENANCE> <timestamp> <source|-> [region|-]
-      if (tokens.size() < 11) {
+      if (tokens.size() < 12) {
         line_status = fail(ErrorCode::InvalidArgument, "counter line needs 11 fields");
       } else {
         CounterPublication publication;
@@ -402,8 +391,11 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
         std::uint64_t raw = 0;
         std::uint64_t scale = 0;
         std::uint64_t timestamp = 0;
+        std::optional<ResourceRef> source;
         if (!id.ok()) {
           line_status = Status(id.error());
+        } else if (!parse_resource(tokens[11], &source)) {
+          line_status = fail(ErrorCode::InvalidArgument, "counter resource field is malformed");
         } else if (!type.ok()) {
           line_status = Status(type.error());
         } else if (!kind.ok()) {
@@ -414,6 +406,8 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
                    !parse_u64(tokens[7], &raw) || !parse_u64(tokens[8], &scale) ||
                    !parse_u64(tokens[10], &timestamp)) {
           line_status = fail(ErrorCode::InvalidArgument, "counter numeric field is not numeric");
+        } else if (width == 0 || width > Limits::kMaxCounterWidth) {
+          line_status = fail(ErrorCode::OutOfRange, "counter width out of range");
         } else if (!provenance.ok()) {
           line_status = Status(provenance.error());
         } else {
@@ -426,18 +420,13 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
           publication.raw_value = raw;
           publication.bytes_per_unit = scale;
           publication.timestamp_ns = static_cast<Nanos>(timestamp);
-          publication.provenance = provenance.value();
+          publication.provenance = imported_provenance(provenance.value());
           publication.granularity = scope.value() == CounterScope::PerRegion
                                         ? EvidenceGranularity::Region
                                         : EvidenceGranularity::Device;
-          std::optional<ResourceRef> source;
-          if (parse_resource(tokens[11], &source) && source.has_value()) {
-            publication.source = source;
-          }
-          std::optional<ResourceRef> region_ref;
-          if (tokens.size() > 12 && parse_resource(tokens[12], &region_ref) &&
-              region_ref.has_value()) {
-            const Result<MemoryRegionId> region = MemoryRegionId::parse(region_ref->id.str());
+          publication.source = source;
+          if (tokens.size() > 12 && tokens[12] != "-") {
+            const Result<MemoryRegionId> region = MemoryRegionId::parse(tokens[12]);
             if (!region.ok()) {
               line_status = Status(region.error());
             } else {
@@ -445,11 +434,16 @@ Result<TraceImportReport> import_trace_text(std::string_view text, IngestionSink
               publication.region_generation = MemoryRegionGeneration{1};
             }
           }
-          const Result<CounterOutcome> outcome = sink.publish_counter(std::move(publication));
-          if (!outcome.ok()) {
-            line_status = Status(outcome.error());
-          } else {
-            ++report.counters_published;
+          if (line_status.ok()) {
+            const Result<CounterOutcome> outcome = sink.publish_counter(std::move(publication));
+            if (!outcome.ok()) {
+              line_status = Status(outcome.error());
+            } else if (!outcome.value().accepted) {
+              line_status = fail(ErrorCode::InvalidArgument, "coordinator rejected the counter",
+                                 outcome.value().detail);
+            } else {
+              ++report.counters_published;
+            }
           }
         }
       }

@@ -5,16 +5,19 @@
 // The runtime facade.
 //
 // Locking: exactly one mutex (Impl::mutex) guards every field of State.  No
-// lock is ever held across socket I/O, filesystem I/O, callbacks, vendor APIs,
-// long-running analysis, thread joins or process waits.  Nested locking does
-// not occur anywhere in this file; analysis and snapshot assembly run while
-// the state mutex is held but never acquire another lock.
+// lock on State is ever held across socket I/O, filesystem I/O, callbacks,
+// vendor APIs, long-running analysis, thread joins or process waits.  The one
+// other mutex, Impl::save_mutex, orders the writers of a state file and is
+// taken before the state mutex; analysis and snapshot assembly run while the
+// state mutex is held but never acquire another lock.
 
 #include "coherence/observatory.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -94,9 +97,10 @@ SequenceDecision account_sequence(PublisherState& publisher, std::uint64_t seque
     return decision;
   }
 
-  // A watermark restored from durable state cannot be distinguished from a
-  // replay inside the retention window, so anything at or below it is refused.
-  if (publisher.durable_watermark && sequence <= publisher.high_watermark) {
+  // A sequence at or below a watermark restored from durable state cannot be
+  // distinguished from a replay, so it is refused.  Sequences accepted since
+  // then follow the normal window rules.
+  if (sequence <= publisher.durable_floor) {
     decision.disposition = IngestionDisposition::Rejected;
     decision.code = ErrorCode::StaleSequence;
     decision.detail = "sequence at or below the durable replay watermark";
@@ -145,14 +149,13 @@ void commit_sequence(PublisherState& publisher, std::uint64_t sequence,
     publisher.high_watermark = sequence;
     publisher.has_watermark = true;
   }
-  if (publisher.window.find(sequence) == publisher.window.end()) {
-    publisher.window.emplace(sequence, content_hash);
-    publisher.window_order.push_back(sequence);
-  }
-  while (publisher.window_order.size() > Limits::kMaxSequenceWindow) {
-    const std::uint64_t victim = publisher.window_order.front();
-    publisher.window_order.pop_front();
-    publisher.window.erase(victim);
+  publisher.window.emplace(sequence, content_hash);
+  // Only sequences below the window floor are forgotten.  They are refused as
+  // stale, so forgetting them can never let a duplicate be counted again.
+  if (publisher.high_watermark >= Limits::kMaxSequenceWindow) {
+    publisher.window.erase(
+        publisher.window.begin(),
+        publisher.window.upper_bound(publisher.high_watermark - Limits::kMaxSequenceWindow));
   }
 }
 
@@ -174,6 +177,9 @@ void commit_event_id(PublisherState& publisher, std::uint64_t event_id,
 
 struct Observatory::Impl {
   mutable std::mutex mutex;
+  /// Orders state-file writers.  Taken before the state mutex, by save_state
+  /// only.
+  std::mutex save_mutex;
   detail::State state;
 
   Impl() {
@@ -230,6 +236,53 @@ bool is_power_of_two(std::uint64_t value) noexcept {
   return value != 0 && (value & (value - 1)) == 0;
 }
 
+/// Validates an identity that a record may leave empty.
+Status validate_optional_token(std::string_view token) {
+  return token.empty() ? Status() : validate_identity_token(token);
+}
+
+void add_saturating(std::uint64_t& target, std::uint64_t amount) noexcept {
+  target = checked_add(target, amount).value;
+}
+
+/// Content identity of a counter sample, the counterpart of
+/// Observation::content_hash() in the shared sequence space.
+std::uint64_t counter_content_hash(const CounterPublication& publication) {
+  std::uint64_t h = detail::fnv1a_str(detail::fnv1a_init(), "counter");
+  auto add_ref = [&h](const std::optional<ResourceRef>& ref) {
+    h = detail::fnv1a_u64(h, ref.has_value() ? 1u : 0u);
+    if (ref.has_value()) {
+      h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(ref->kind));
+      h = detail::fnv1a_str(h, ref->id.view());
+      h = detail::fnv1a_u64(h, ref->generation);
+    }
+  };
+  h = detail::fnv1a_str(h, publication.counter.view());
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.mapped_type));
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.kind));
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.scope));
+  h = detail::fnv1a_u64(h, publication.width_bits);
+  h = detail::fnv1a_u64(h, publication.generation.value());
+  h = detail::fnv1a_u64(h, publication.sampling_epoch.value());
+  h = detail::fnv1a_u64(h, publication.evidence_generation.value());
+  h = detail::fnv1a_u64(h, publication.raw_value);
+  h = detail::fnv1a_u64(h, publication.bytes_per_unit);
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.timestamp_ns));
+  add_ref(publication.source);
+  add_ref(publication.target);
+  h = detail::fnv1a_str(h, publication.region.has_value() ? publication.region->view()
+                                                          : std::string_view());
+  h = detail::fnv1a_u64(
+      h, publication.region_generation.has_value() ? publication.region_generation->value() : 0);
+  h = detail::fnv1a_str(h, publication.workload.has_value() ? publication.workload->view()
+                                                            : std::string_view());
+  h = detail::fnv1a_u64(h, publication.topology_generation.value());
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.provenance));
+  h = detail::fnv1a_u64(h, static_cast<std::uint64_t>(publication.granularity));
+  h = detail::fnv1a_u64(h, publication.metadata.canonical_hash());
+  return h;
+}
+
 }  // namespace
 
 Observatory::Observatory(ObservatoryOptions options) : impl_(std::make_unique<Impl>()) {
@@ -251,6 +304,8 @@ Observatory::Observatory(ObservatoryOptions options) : impl_(std::make_unique<Im
   install_default_capabilities(state);
   NodeRecord node;
   node.id = state.options.node_id;
+  state.options.display_name =
+      detail::truncate(state.options.display_name, Limits::kMaxRegionAnnotationLength);
   node.display_name = state.options.display_name.empty() ? state.options.node_id.str()
                                                          : state.options.display_name;
   node.registered_at_ns = state.started_at_ns;
@@ -319,6 +374,10 @@ Status Observatory::register_processor(ProcessorRecord record) {
   }
   const std::lock_guard<std::mutex> lock(impl_->mutex);
   State& state = impl_->state;
+  if (!record.node.empty() && state.nodes.find(record.node.str()) == state.nodes.end()) {
+    return fail(ErrorCode::InvalidArgument, "processor references an unregistered node",
+                record.node.str());
+  }
   const auto existing = state.processors.find(record.id.str());
   if (existing == state.processors.end()) {
     if (state.processors.size() >= Limits::kMaxProcessorCount) {
@@ -353,6 +412,10 @@ Status Observatory::register_accelerator(AcceleratorRecord record) {
   }
   if (record.generation.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "accelerator generation must be non-zero");
+  }
+  const Status node_token = validate_optional_token(record.node.view());
+  if (!node_token.ok()) {
+    return node_token;
   }
   if (record.vendor.size() > Limits::kMaxNameLength ||
       record.vendor_uuid.size() > Limits::kMaxRegionAnnotationLength) {
@@ -401,6 +464,10 @@ Status Observatory::register_memory_domain(MemoryDomainRecord record) {
   }
   if (record.generation.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "memory domain generation must be non-zero");
+  }
+  const Status node_token = validate_optional_token(record.node.view());
+  if (!node_token.ok()) {
+    return node_token;
   }
   if (!valid_enum_range(static_cast<std::uint8_t>(record.kind), 7)) {
     return fail(ErrorCode::InvalidArgument, "memory domain kind out of range");
@@ -492,6 +559,10 @@ Status Observatory::register_region(RegionRecord record) {
   if (record.generation.is_zero()) {
     return fail(ErrorCode::InvalidArgument, "region generation must be non-zero");
   }
+  const Status workload_token = validate_optional_token(record.workload.view());
+  if (!workload_token.ok()) {
+    return workload_token;
+  }
   if (!valid_enum_range(static_cast<std::uint8_t>(record.sharing_scope), 6)) {
     return fail(ErrorCode::InvalidArgument, "sharing scope out of range");
   }
@@ -553,6 +624,21 @@ Status Observatory::register_region(RegionRecord record) {
     record.registered_at_ns = monotonic_now_ns();
   }
   record.loaded_from_state = false;
+  bool superseded = existing != state.regions.end() &&
+                    existing->second.generation != record.generation;
+  if (existing == state.regions.end()) {
+    // Evidence that named this identity before it was registered belongs to
+    // the generation it stated, not to the one registered now.
+    const auto evidence = state.region_evidence.find(record.id.str());
+    superseded = evidence != state.region_evidence.end() &&
+                 std::any_of(evidence->second.samples.begin(), evidence->second.samples.end(),
+                             [&record](const detail::OwnershipSample& sample) {
+                               return sample.region_generation != record.generation;
+                             });
+  }
+  if (superseded) {
+    detail::discard_superseded_region_evidence(state, record);
+  }
   state.regions[record.id.str()] = std::move(record);
   return Status();
 }
@@ -595,6 +681,9 @@ Status Observatory::set_topology_link(TopologyLink link) {
   if (!valid_enum_range(static_cast<std::uint8_t>(link.locality), kLocalityCount)) {
     return fail(ErrorCode::InvalidArgument, "topology link locality out of range");
   }
+  if (!valid_enum_range(static_cast<std::uint8_t>(link.provenance), 10)) {
+    return fail(ErrorCode::InvalidArgument, "topology link provenance out of range");
+  }
   if (link.latency_ns < -1 || link.latency_ns > Limits::kMaxMeasuredDurationNs) {
     return fail(ErrorCode::OutOfRange, "topology link latency out of range");
   }
@@ -613,7 +702,13 @@ Status Observatory::set_topology_link(TopologyLink link) {
   }
   for (TopologyLink& existing : state.topology.links) {
     if (existing.from == link.from && existing.to == link.to) {
+      // Evidence already produced was bound to the relationship being replaced,
+      // so a changed locality is a new topology generation.
+      const bool changed = existing.locality != link.locality;
       existing = std::move(link);
+      if (changed) {
+        detail::bump_topology(state, "a registered link changed its locality");
+      }
       return Status();
     }
   }
@@ -643,7 +738,12 @@ Status Observatory::set_capability(Capability capability) {
     return fail(ErrorCode::InvalidArgument, "capability status out of range");
   }
   const std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->state.capabilities[capability.key] = std::move(capability);
+  auto& capabilities = impl_->state.capabilities;
+  if (capabilities.find(capability.key) == capabilities.end() &&
+      capabilities.size() >= Limits::kMaxCapabilityCount) {
+    return fail(ErrorCode::TooMany, "capability capacity reached");
+  }
+  capabilities[capability.key] = std::move(capability);
   return Status();
 }
 
@@ -704,10 +804,35 @@ Result<PublisherView> Observatory::register_publisher(const PublisherRegistratio
   }
 
   const std::string key = registration.id.str();
+  const std::string boot_key = detail::boot_key(registration.id, registration.boot);
+
+  // A refused boot must leave the publisher that is current untouched, so this
+  // comes before anything is superseded.
+  if (const auto fenced = state.watermarks.find(boot_key);
+      fenced != state.watermarks.end() && fenced->second.fenced) {
+    return fail_as<PublisherView>(
+        ErrorCode::StaleBoot,
+        "publisher boot identity was fenced and can never be re-admitted", boot_key);
+  }
+
   auto existing = state.publishers.find(key);
   if (existing == state.publishers.end()) {
     if (state.publishers.size() >= Limits::kMaxPublisherCount) {
-      return fail_as<PublisherView>(ErrorCode::TooMany, "publisher capacity reached");
+      // Fenced publishers can never publish again: the one seen longest ago
+      // gives up its entry.  Its replay watermark stays.
+      auto victim = state.publishers.end();
+      for (auto it = state.publishers.begin(); it != state.publishers.end(); ++it) {
+        if (it->second.view.fenced &&
+            (victim == state.publishers.end() ||
+             it->second.view.last_seen_ns < victim->second.view.last_seen_ns)) {
+          victim = it;
+        }
+      }
+      if (victim == state.publishers.end()) {
+        return fail_as<PublisherView>(ErrorCode::TooMany, "publisher capacity reached");
+      }
+      state.publishers.erase(victim);
+      ++state.loss.evicted_history_records;
     }
   } else if (existing->second.view.boot == registration.boot) {
     if (existing->second.view.fenced) {
@@ -726,13 +851,10 @@ Result<PublisherView> Observatory::register_publisher(const PublisherRegistratio
     watermark.fence_reason = FenceReason::SupersededByNewBoot;
     watermark.boot_incarnations = existing->second.boot_incarnations;
     watermark.last_seen_ns = existing->second.view.last_seen_ns;
-    if (state.watermarks.size() >= Limits::kMaxPublisherWatermarks &&
-        state.watermarks.find(detail::boot_key(watermark.publisher, watermark.boot)) ==
-            state.watermarks.end()) {
-      return fail_as<PublisherView>(ErrorCode::TooMany,
-                                    "publisher boot watermark capacity reached");
+    if (existing->second.view.fenced) {
+      watermark.fence_reason = existing->second.view.fence_reason;
     }
-    state.watermarks[detail::boot_key(watermark.publisher, watermark.boot)] = watermark;
+    detail::store_watermark(state, watermark);
 
     StaleEvidenceRecord record;
     record.kind = StaleEvidenceRecord::Kind::StaleBoot;
@@ -743,12 +865,12 @@ Result<PublisherView> Observatory::register_publisher(const PublisherRegistratio
     detail::record_stale(state, std::move(record));
   }
 
-  const std::string boot_key = detail::boot_key(registration.id, registration.boot);
-  if (const auto fenced = state.watermarks.find(boot_key); fenced != state.watermarks.end()) {
-    if (fenced->second.fenced) {
-      return fail_as<PublisherView>(
-          ErrorCode::StaleBoot,
-          "publisher boot identity was fenced and can never be re-admitted", boot_key);
+  // Boots of this publisher restored from durable state are superseded as well.
+  for (auto& entry : state.watermarks) {
+    PublisherWatermark& other = entry.second;
+    if (!other.fenced && other.publisher == registration.id && other.boot != registration.boot) {
+      other.fenced = true;
+      other.fence_reason = FenceReason::SupersededByNewBoot;
     }
   }
 
@@ -783,8 +905,8 @@ Result<PublisherView> Observatory::register_publisher(const PublisherRegistratio
     publisher.view.rejected_events = 0;
     publisher.has_watermark = false;
     publisher.high_watermark = 0;
+    publisher.durable_floor = 0;
     publisher.window.clear();
-    publisher.window_order.clear();
     publisher.recent_event_ids.clear();
     publisher.recent_event_order.clear();
     publisher.boot_incarnations = previous_incarnations + 1;
@@ -796,7 +918,7 @@ Result<PublisherView> Observatory::register_publisher(const PublisherRegistratio
     if (restored->second.has_watermark && !publisher.has_watermark) {
       publisher.has_watermark = true;
       publisher.high_watermark = restored->second.high_watermark;
-      publisher.durable_watermark = true;
+      publisher.durable_floor = restored->second.high_watermark;
       publisher.view.sequences.high_watermark = EventSequence{restored->second.high_watermark};
     }
     restored->second.fenced = false;
@@ -825,12 +947,16 @@ Result<PublisherView> Observatory::fence_publisher_boot(const PublisherId& publi
                                   detail::format_u64(boot.value()));
   }
   PublisherState& publisher = it->second;
+  if (publisher.view.fenced) {
+    // The first fence decides; its reason is what recovery relies on.
+    return Result<PublisherView>(publisher.view);
+  }
   publisher.view.current = false;
   publisher.view.fenced = true;
   publisher.view.fence_reason = reason;
   publisher.view.fence_detail = std::move(detail_text);
 
-  PublisherWatermark& watermark = state.watermarks[detail::boot_key(publisher_id, boot)];
+  PublisherWatermark watermark;
   watermark.publisher = publisher_id;
   watermark.boot = boot;
   watermark.high_watermark = publisher.high_watermark;
@@ -839,9 +965,7 @@ Result<PublisherView> Observatory::fence_publisher_boot(const PublisherId& publi
   watermark.fence_reason = reason;
   watermark.boot_incarnations = publisher.boot_incarnations;
   watermark.last_seen_ns = publisher.view.last_seen_ns;
-  while (state.watermarks.size() > Limits::kMaxPublisherWatermarks) {
-    state.watermarks.erase(state.watermarks.begin());
-  }
+  detail::store_watermark(state, std::move(watermark));
 
   StaleEvidenceRecord record;
   record.kind = StaleEvidenceRecord::Kind::FencedPublisher;
@@ -881,7 +1005,9 @@ Status Observatory::fence_all_publishers(FenceReason reason, std::string detail_
   for (const auto& entry : boots) {
     const Result<PublisherView> fenced =
         fence_publisher_boot(entry.first, entry.second, reason, detail_text);
-    if (!fenced.ok() && fenced.code() != ErrorCode::NotFound) {
+    // A boot replaced in the meantime is superseded and therefore fenced already.
+    if (!fenced.ok() && fenced.code() != ErrorCode::NotFound &&
+        fenced.code() != ErrorCode::StaleBoot) {
       return Status(fenced.error());
     }
   }
@@ -1004,9 +1130,9 @@ IngestContext ingest_locked(State& state, Observation& observation) {
     observation.late = true;
   }
   if (decision.missing != 0) {
-    publisher.view.sequences.missing_events += decision.missing;
+    add_saturating(publisher.view.sequences.missing_events, decision.missing);
     publisher.view.sequences.sequence_gaps += 1;
-    state.loss.missing_sequences += decision.missing;
+    add_saturating(state.loss.missing_sequences, decision.missing);
   }
   publisher.view.sequences.accepted += 1;
   publisher.view.sequences.high_watermark = EventSequence{publisher.high_watermark};
@@ -1088,16 +1214,20 @@ Result<BatchOutcome> Observatory::ingest_batch(std::vector<Observation> observat
     const std::size_t limit = state.options.max_pending_ingestion;
     if (state.pending_ingestion + observations.size() > limit) {
       state.loss.backpressure_rejections += observations.size();
-      return fail_as<BatchOutcome>(ErrorCode::Capacity,
-                                   "ingestion capacity reached; batch rejected",
-                                   detail::format_u64(state.pending_ingestion));
+      if (state.options.overflow_policy == OverflowPolicy::Reject) {
+        return fail_as<BatchOutcome>(ErrorCode::Capacity,
+                                     "ingestion capacity reached; batch rejected",
+                                     detail::format_u64(state.pending_ingestion));
+      }
     }
     state.pending_ingestion += observations.size();
   }
 
   BatchOutcome outcome;
   outcome.per_event.reserve(observations.size());
+  std::set<std::string> contributors;
   for (Observation& observation : observations) {
+    const std::string contributor = observation.source_publisher.str();
     const Result<IngestionOutcome> result = ingest(std::move(observation));
     if (!result.ok()) {
       IngestionOutcome rejected;
@@ -1115,13 +1245,22 @@ Result<BatchOutcome> Observatory::ingest_batch(std::vector<Observation> observat
       case IngestionDisposition::Duplicate: outcome.duplicates += 1; break;
       case IngestionDisposition::Rejected: outcome.rejected += 1; break;
     }
-    outcome.missing_sequences += per_event.missing_sequences;
+    if (per_event.disposition == IngestionDisposition::Accepted ||
+        per_event.disposition == IngestionDisposition::AcceptedLate) {
+      contributors.insert(contributor);
+    }
+    add_saturating(outcome.missing_sequences, per_event.missing_sequences);
     outcome.per_event.push_back(per_event);
   }
-
   {
     const std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->state.pending_ingestion -= observations.size();
+    for (const std::string& contributor : contributors) {
+      const auto it = impl_->state.publishers.find(contributor);
+      if (it != impl_->state.publishers.end()) {
+        it->second.view.accepted_batches += 1;
+      }
+    }
   }
   return Result<BatchOutcome>(std::move(outcome));
 }
@@ -1163,9 +1302,7 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
   }
 
   // Counters consume the same per-publisher sequence space as events.
-  const std::uint64_t counter_hash =
-      detail::fnv1a_str(detail::fnv1a_str(detail::fnv1a_init(), publication.counter.view()),
-                        detail::format_u64(publication.raw_value));
+  const std::uint64_t counter_hash = counter_content_hash(publication);
   const SequenceDecision decision =
       account_sequence(publisher, publication.sequence.value(), counter_hash);
   if (decision.disposition == IngestionDisposition::Duplicate) {
@@ -1184,14 +1321,47 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
     }
     return fail_as<CounterOutcome>(decision.code, decision.detail);
   }
+
+  // Every refusal comes before the sequence is consumed: a rejected sample
+  // mutates nothing and may be corrected and sent again.
+  const std::uint64_t width_max =
+      publication.width_bits >= 64 ? std::numeric_limits<std::uint64_t>::max()
+                                   : ((1ull << publication.width_bits) - 1ull);
+  if (publication.kind != CounterKind::Delta && publication.kind != CounterKind::Sampled &&
+      publication.raw_value > width_max) {
+    state.loss.rejected_malformed += 1;
+    publisher.view.rejected_events += 1;
+    return fail_as<CounterOutcome>(ErrorCode::OutOfRange,
+                                   "counter value exceeds its declared width");
+  }
+
+  CounterKey key;
+  key.publisher = publication.publisher.str();
+  key.boot = publication.publisher_boot.value();
+  key.counter = publication.counter.str();
+  if (state.counters.find(key) == state.counters.end() &&
+      state.counters.size() >= Limits::kMaxCounterRecords) {
+    // Counters of a boot that is no longer current can never be sampled again.
+    std::erase_if(state.counters, [&state](const auto& entry) {
+      const auto owner = state.publishers.find(entry.first.publisher);
+      return owner == state.publishers.end() || owner->second.view.fenced ||
+             owner->second.view.boot.value() != entry.first.boot;
+    });
+    if (state.counters.size() >= Limits::kMaxCounterRecords) {
+      state.loss.rejected_overflow += 1;
+      publisher.view.rejected_events += 1;
+      return fail_as<CounterOutcome>(ErrorCode::Capacity, "counter capacity reached");
+    }
+  }
+
   commit_sequence(publisher, publication.sequence.value(), counter_hash);
   if (decision.disposition == IngestionDisposition::AcceptedLate) {
     publisher.view.sequences.late_events += 1;
   }
   if (decision.missing != 0) {
-    publisher.view.sequences.missing_events += decision.missing;
+    add_saturating(publisher.view.sequences.missing_events, decision.missing);
     publisher.view.sequences.sequence_gaps += 1;
-    state.loss.missing_sequences += decision.missing;
+    add_saturating(state.loss.missing_sequences, decision.missing);
   }
   publisher.view.sequences.accepted += 1;
   publisher.view.sequences.high_watermark = EventSequence{publisher.high_watermark};
@@ -1199,26 +1369,28 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
   publisher.view.accepted_counters += 1;
   publisher.view.last_seen_ns = monotonic_now_ns();
 
-  CounterKey key;
-  key.publisher = publication.publisher.str();
-  key.boot = publication.publisher_boot.value();
-  key.counter = publication.counter.str();
-
-  if (state.counters.find(key) == state.counters.end() &&
-      state.counters.size() >= Limits::kMaxCounterRecords) {
-    state.loss.rejected_overflow += 1;
-    return fail_as<CounterOutcome>(ErrorCode::Capacity, "counter capacity reached");
-  }
   CounterState& counter = state.counters[key];
-
   CounterOutcome outcome;
+
+  // A sample older than the newest one of this counter says nothing new about
+  // an absolute counter: the newer sample already covers its interval.  It must
+  // not become the baseline again, or the interval would be counted twice.
+  const bool superseded_sample =
+      counter.samples != 0 && publication.sequence.value() < counter.last_sequence;
+  if (superseded_sample && publication.kind != CounterKind::Delta) {
+    counter.samples += 1;
+    outcome.accepted = true;
+    outcome.detail = "late counter sample; a newer sample already covers its interval";
+    return Result<CounterOutcome>(std::move(outcome));
+  }
+
   const bool identity_changed =
       counter.samples != 0 && (counter.generation != publication.generation ||
                                counter.kind != publication.kind ||
                                counter.scope != publication.scope ||
                                counter.width_bits != publication.width_bits ||
                                counter.mapped_type != publication.mapped_type);
-  if (identity_changed) {
+  if (identity_changed && !superseded_sample) {
     outcome.discontinuity = true;
     outcome.discontinuity_reason = "counter generation or descriptor changed";
     counter.accumulated = 0;
@@ -1227,29 +1399,21 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
     publisher.view.sequences.counter_resets += 1;
   }
 
-  counter.kind = publication.kind;
-  counter.scope = publication.scope;
-  counter.width_bits = publication.width_bits;
-  counter.generation = publication.generation;
-  counter.bytes_per_unit = publication.bytes_per_unit;
-  counter.mapped_type = publication.mapped_type;
-  counter.provenance = publication.provenance;
-  counter.granularity = publication.granularity;
-  counter.source = publication.source;
-  counter.target = publication.target;
-  counter.region = publication.region;
-  counter.region_generation = publication.region_generation;
-  counter.workload = publication.workload;
-  counter.topology_generation = publication.topology_generation;
-
-  const std::uint64_t width_max =
-      publication.width_bits >= 64 ? std::numeric_limits<std::uint64_t>::max()
-                                   : ((1ull << publication.width_bits) - 1ull);
-  if (publication.kind != CounterKind::Delta && publication.kind != CounterKind::Sampled &&
-      publication.raw_value > width_max) {
-    state.loss.rejected_malformed += 1;
-    return fail_as<CounterOutcome>(ErrorCode::OutOfRange,
-                                   "counter value exceeds its declared width");
+  if (!superseded_sample) {
+    counter.kind = publication.kind;
+    counter.scope = publication.scope;
+    counter.width_bits = publication.width_bits;
+    counter.generation = publication.generation;
+    counter.bytes_per_unit = publication.bytes_per_unit;
+    counter.mapped_type = publication.mapped_type;
+    counter.provenance = publication.provenance;
+    counter.granularity = publication.granularity;
+    counter.source = publication.source;
+    counter.target = publication.target;
+    counter.region = publication.region;
+    counter.region_generation = publication.region_generation;
+    counter.workload = publication.workload;
+    counter.topology_generation = publication.topology_generation;
   }
 
   std::uint64_t delta = 0;
@@ -1285,18 +1449,24 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
       break;
   }
 
-  counter.has_last = true;
-  counter.last_raw = publication.raw_value;
   counter.samples += 1;
-  if (!counter.has_time) {
-    counter.first_ns = publication.timestamp_ns;
-    counter.has_time = true;
+  if (!superseded_sample) {
+    counter.has_last = true;
+    counter.last_raw = publication.raw_value;
+    counter.last_sequence = publication.sequence.value();
+    if (!counter.has_time) {
+      counter.first_ns = publication.timestamp_ns;
+      counter.has_time = true;
+    }
+    counter.last_ns = publication.timestamp_ns;
   }
-  counter.last_ns = publication.timestamp_ns;
-  const AddResult accumulated = checked_add(counter.accumulated, delta);
-  counter.accumulated = accumulated.value;
-  if (accumulated.overflowed) {
-    counter.saturated = true;
+
+  if (!superseded_sample || !identity_changed) {
+    const AddResult accumulated = checked_add(counter.accumulated, delta);
+    counter.accumulated = accumulated.value;
+    if (accumulated.overflowed) {
+      counter.saturated = true;
+    }
   }
 
   outcome.accepted = true;
@@ -1350,6 +1520,9 @@ Result<CounterOutcome> Observatory::ingest_counter(CounterPublication publicatio
   derived.counter_generation = publication.generation;
   const AddResult scaled = checked_mul(delta, publication.bytes_per_unit);
   derived.bytes = scaled.value > Limits::kMaxByteCount ? Limits::kMaxByteCount : scaled.value;
+  if (derived.bytes != scaled.value) {
+    counter.saturated = true;
+  }
   derived.precision = Precision::ExactCounterDelta;
   derived.granularity = publication.granularity;
   derived.provenance = publication.provenance;
@@ -1491,8 +1664,14 @@ Result<RegionAnalysis> Observatory::analyze_region(const MemoryRegionId& region,
   }
   detail::CostInputs inputs;
   inputs.bytes = analysis.bytes;
-  inputs.remote_reads = 0;
-  inputs.remote_writes = 0;
+  if (const AggregateValue* bucket =
+          state.aggregates.find(AggregateKey{AggregateDimension::Region, region.str()});
+      bucket != nullptr) {
+    inputs.remote_reads = bucket->remote_reads;
+    inputs.remote_writes = bucket->remote_writes;
+    inputs.retries = bucket->retries;
+    inputs.conflicts = bucket->conflicts;
+  }
   inputs.invalidations = analysis.invalidations;
   inputs.ownership_transfers = analysis.ownership_transfers;
   inputs.precision = analysis.precision;
@@ -1569,14 +1748,32 @@ Result<ReconcileReport> Observatory::reconcile_current_evidence() {
 
 Result<PersistenceReport> Observatory::save_state(const std::filesystem::path& path,
                                                    const PersistenceOptions& options) {
-  std::unique_lock<std::mutex> lock(impl_->mutex);
-  return detail::save_state(impl_->state, path, options);
+  // Savers queue on their own mutex so that an older copy can never replace a
+  // newer one.  The state mutex covers only the copy, never the file.
+  const std::lock_guard<std::mutex> saving(impl_->save_mutex);
+  PersistenceReport report;
+  Result<std::vector<std::uint8_t>> encoded = [&]() {
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    return detail::encode_state(impl_->state, options, &report);
+  }();
+  if (!encoded.ok()) {
+    return Result<PersistenceReport>(encoded.error());
+  }
+  const Status written = detail::write_state(path, encoded.value(), options);
+  if (!written.ok()) {
+    return Result<PersistenceReport>(written.error());
+  }
+  return Result<PersistenceReport>(std::move(report));
 }
 
 Result<PersistenceReport> Observatory::load_state(const std::filesystem::path& path,
                                                    const PersistenceOptions& options) {
-  std::unique_lock<std::mutex> lock(impl_->mutex);
-  return detail::load_state(impl_->state, path, options);
+  const Result<std::vector<std::uint8_t>> data = detail::read_state(path, options);
+  if (!data.ok()) {
+    return Result<PersistenceReport>(data.error());
+  }
+  const std::lock_guard<std::mutex> lock(impl_->mutex);
+  return detail::apply_state(impl_->state, data.value(), options);
 }
 
 // ---- Diagnostics -------------------------------------------------------
